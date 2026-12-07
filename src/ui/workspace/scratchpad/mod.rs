@@ -3,7 +3,7 @@ use std::{cell::RefCell, rc::Rc};
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyBinding, MouseButton, ParentElement as _, Render,
-    Styled as _, Subscription, WeakEntity, Window, actions,
+    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, actions,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _,
@@ -12,6 +12,7 @@ use gpui_kit::{
         input::{Editor, EditorState, highlight_characters},
         resizable::{ResizableState, resizable_panel, v_resizable},
         table::TableState,
+        tooltip::Tooltip,
     },
     div,
     prelude::FluentBuilder as _,
@@ -22,7 +23,7 @@ use tokio::runtime::Handle;
 
 use crate::database::query::QueryOutput;
 use crate::session::{ConnectionTier, Session};
-use crate::ui::workspace::table::{columns_for_preview, workspace_data_table};
+use crate::ui::workspace::table::{columns_for_preview, table_height, workspace_data_table};
 
 use crate::ui::workspace::table::WorkspaceTableDelegate;
 use autocomplete::{SqlCompletionCatalog, SqlCompletionProvider};
@@ -307,9 +308,7 @@ impl Render for SqlScratchpad {
         let disabled = self.running
             || state.query_connection().is_none()
             || self.editor.read(cx).value().trim().is_empty();
-        let target = execution_scope(state)
-            .map(|scope| format!("Target · {scope}"))
-            .unwrap_or_else(|| "No connection selected".to_owned());
+        let target = execution_scope(state).unwrap_or_else(|| "No connection selected".to_owned());
         let status = if self.running {
             "Running SQL…"
         } else if production {
@@ -319,8 +318,12 @@ impl Render for SqlScratchpad {
         } else if state.active_connection_tier().is_none() {
             "Connect to a database to run SQL"
         } else {
-            "SQL can change data · Ctrl+Enter to run"
+            "SQL can change data"
         };
+        let show_status = self.running
+            || production
+            || state.loading()
+            || state.active_connection_tier().is_none();
         let min_height = window.rem_size() * 8.;
         let count = self
             .result
@@ -330,17 +333,23 @@ impl Render for SqlScratchpad {
             .result
             .as_ref()
             .and_then(|result| result.statements.get(self.selected_statement));
+        let row_count = statement
+            .and_then(|statement| statement.table.as_ref())
+            .map_or(0, |table| table.rows.len());
         let summary =
             statement.map(
                 |statement| match (statement.table.as_ref(), statement.rows_affected) {
-                    (Some(table), Some(affected)) => format!(
-                        "{} displayed · {affected} rows returned or affected",
-                        table.rows.len()
-                    ),
-                    (Some(table), None) => {
-                        format!("{} displayed · statement incomplete", table.rows.len())
+                    (Some(table), Some(total)) if table.rows.len() as u64 == total => {
+                        let count = table.rows.len();
+                        format!("{count} {}", if count == 1 { "row" } else { "rows" })
                     }
-                    (None, Some(affected)) => format!("{affected} rows returned or affected"),
+                    (Some(table), Some(total)) => {
+                        format!("{} shown · {total} returned or affected", table.rows.len())
+                    }
+                    (Some(table), None) => {
+                        format!("{} shown · statement incomplete", table.rows.len())
+                    }
+                    (None, Some(total)) => format!("{total} rows returned or affected"),
                     (None, None) => "Statement incomplete".into(),
                 },
             );
@@ -371,28 +380,39 @@ impl Render for SqlScratchpad {
             .child(v_resizable("sql-scratchpad-split").with_state(&self.split)
                 .child(resizable_panel().size_range(min_height..gpui_kit::Pixels::MAX).child(
                     div().size_full().flex().flex_col().min_h_0().min_w_0()
-                        .child(div().flex().items_center().gap_2().px_3().py_1()
-                            .child(Button::new("run-sql").small().label("Run SQL").disabled(disabled).on_click(cx.listener(|this, _, window, cx| this.run(window, cx))))
-                            .child(div().text_sm().child("Query")))
-                        .child(div().px_3().pb_2().text_sm().text_color(cx.theme().muted_foreground).child(target).child(div().child(status)))
-                        .child(div().flex_1().min_h_0().min_w_0().child(Editor::new(&self.editor).rounded_none().h_full().font_family("JetBrains Mono").aria_label("SQL query")))
+                        .child(div().flex().items_center().gap_3().px_3().py_2().min_w_0()
+                            .child(div().flex().flex_col().min_w_0().flex_1()
+                                .child(div().text_sm().child("Query"))
+                                .child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(target)))
+                            .when(!show_status, |bar| bar.child(div().text_xs().text_color(cx.theme().muted_foreground).child(status)))
+                            .child(Button::new("run-sql").small().primary().icon(IconName::Play)
+                                .label(if self.running { "Running…" } else { "Run SQL" })
+                                .tooltip("Run SQL (Ctrl+Enter)")
+                                .disabled(disabled).on_click(cx.listener(|this, _, window, cx| this.run(window, cx)))))
+                        .when(show_status, |panel| panel.child(div().px_3().pb_2().text_xs().text_color(cx.theme().muted_foreground).child(status)))
+                        .child(div().flex_1().min_h_0().min_w_0().child(Editor::new(&self.editor)
+                            .appearance(false).bordered(false).rounded_none().h_full()
+                            .font_family("JetBrains Mono").aria_label("SQL query")))
                 ))
                 .child(resizable_panel().size_range(min_height..gpui_kit::Pixels::MAX).child(
                     div().size_full().flex().flex_col().min_h_0().min_w_0()
-                        .child(div().px_3().py_1().text_sm()
+                        .child(div().px_3().py_2().text_sm()
                             .child(div().flex().items_center().gap_2().child("Results")
+                                .when_some(summary, |bar, summary| bar.child(div().text_xs().text_color(cx.theme().muted_foreground).child(summary)))
+                                .when(truncated, |bar| bar.child(div().id("result-truncated").text_xs().text_color(cx.theme().warning)
+                                    .tooltip(|_, cx| cx.new(|_| Tooltip::new("Display limits: 500 rows, 256 KiB total, 2 KiB per value, 512 columns, or 500 statements. SQL execution is not limited.")).into())
+                                    .child("Display limited")))
+                                .child(div().flex_1())
                                 .when(count > 1, |bar| bar
-                                    .child(Button::new("previous-result").small().label("Previous").disabled(self.selected_statement == 0).on_click(cx.listener(|this, _, window, cx| this.select_statement(this.selected_statement.saturating_sub(1), window, cx))))
-                                    .child(format!("Statement {} of {count}", self.selected_statement + 1))
-                                    .child(Button::new("next-result").small().label("Next").disabled(self.selected_statement + 1 >= count).on_click(cx.listener(|this, _, window, cx| this.select_statement(this.selected_statement + 1, window, cx)))))
-                                .when(count == 1, |bar| bar.child("Statement 1"))
-                                .when_some(summary, |bar, summary| bar.child(div().text_color(cx.theme().muted_foreground).child(summary))))
-                            .when_some(self.result_scope.as_ref(), |bar, scope| bar.child(div().text_color(cx.theme().muted_foreground).child(scope.clone())))
-                            .when(truncated, |bar| bar.child(div().text_color(cx.theme().warning).child("Results truncated (500 rows, 256 KiB, 2 KiB per value, 512 columns, or 500 statements). Display limits do not limit SQL execution.")))
+                                    .child(Button::new("previous-result").small().ghost().icon(IconName::ChevronLeft).accessibility_label("Previous statement result").tooltip("Previous statement result").disabled(self.selected_statement == 0).on_click(cx.listener(|this, _, window, cx| this.select_statement(this.selected_statement.saturating_sub(1), window, cx))))
+                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("Statement {} of {count}", self.selected_statement + 1)))
+                                    .child(Button::new("next-result").small().ghost().icon(IconName::ChevronRight).accessibility_label("Next statement result").tooltip("Next statement result").disabled(self.selected_statement + 1 >= count).on_click(cx.listener(|this, _, window, cx| this.select_statement(this.selected_statement + 1, window, cx))))))
+                            .when_some(self.result_scope.as_ref(), |bar, scope| bar.child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(format!("Executed on {scope}"))))
                             .when_some(error, |bar, error| bar.child(div().text_color(cx.theme().danger).child(format!("{error} Earlier statements may already have committed.")))))
-                        .when(self.table.is_none(), |panel| panel.child(div().px_3().py_2().text_sm().text_color(cx.theme().muted_foreground).child(empty)))
+                        .when(self.table.is_none(), |panel| panel.child(div().flex_1().flex().items_center().justify_center().px_3().py_2().text_sm().text_color(cx.theme().muted_foreground).child(empty)))
                         .when_some(self.table.clone(), |panel, table| panel.child(
-                            div().flex_1().min_h_0().min_w_0().font_family("JetBrains Mono").text_xs().key_context("WorkspaceTable")
+                            div().flex_1().flex().flex_col().min_h_0().min_w_0().child(
+                            div().w_full().h(table_height(row_count)).max_h_full().min_h_0().min_w_0().font_family("JetBrains Mono").text_xs().key_context("WorkspaceTable")
                                 .on_action({
                                     let table = table.clone();
                                     move |_: &super::CopySelection, _, cx| {
@@ -402,7 +422,7 @@ impl Render for SqlScratchpad {
                                         }
                                     }
                                 })
-                                .child(workspace_data_table(&table, "SQL results"))
+                                .child(workspace_data_table(&table, "SQL results")))
                         ))
                 )))
     }
