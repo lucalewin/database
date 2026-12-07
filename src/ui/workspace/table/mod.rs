@@ -8,6 +8,7 @@ use gpui_kit::component::{
     button::Button,
     dock::{BasePanel, DockArea, Panel, PanelEvent, PanelId, TabGroup},
     input::{InputEvent, InputState},
+    menu::{DropdownMenu as _, PopupMenuItem},
     scroll::Scrollbar,
     table::{DataTable, TableSelection, TableState},
 };
@@ -19,7 +20,7 @@ use gpui_kit::{
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
-use crate::database::table::{PREVIEW_PAGE_SIZE, PreviewCursor, PreviewRequest};
+use crate::database::table::{PREVIEW_PAGE_SIZE, PreviewCursor, PreviewRequest, RecentPeriod};
 use crate::session::Session;
 use std::collections::BTreeMap;
 
@@ -333,6 +334,20 @@ impl Render for TableTab {
             self.tab_target.schema,
             self.tab_target.name
         );
+        let time_dimension = self
+            .session
+            .read(cx)
+            .time_dimension(
+                self.tab_target.database.name(),
+                &self.tab_target.schema,
+                &self.tab_target.name,
+            )
+            .cloned();
+        let selected_period = self
+            .request
+            .time_filter
+            .as_ref()
+            .map(|filter| filter.period);
         div()
             .size_full()
             .flex()
@@ -344,7 +359,10 @@ impl Render for TableTab {
                     .py_1()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child(scope),
+                    .child(scope)
+                    .when_some(time_dimension.as_ref(), |this, dimension| {
+                        this.child(format!(" · Hypertable · {}", dimension.column))
+                    }),
             )
             .child(
                 div()
@@ -362,14 +380,7 @@ impl Render for TableTab {
                             .tooltip("Refresh table preview")
                             .disabled(self.has_pending(cx) || self.preview_load.target.is_some())
                             .on_click(cx.listener(|this, _, window, cx| {
-                                let target = this.tab_target.clone();
-                                this.open_table(
-                                    target.database,
-                                    target.schema,
-                                    target.name,
-                                    window,
-                                    cx,
-                                );
+                                this.refresh_table(window, cx);
                             })),
                     )
                     .child(
@@ -450,6 +461,53 @@ impl Render for TableTab {
                                         this.edge_page(true, window, cx)
                                     })),
                             ),
+                    )
+                    .when_some(
+                        time_dimension.filter(|dimension| dimension.supports_recent_filter),
+                        |bar, dimension| {
+                            let panel = cx.entity().downgrade();
+                            let label = match selected_period {
+                                Some(RecentPeriod::Hour) => "Last hour",
+                                Some(RecentPeriod::Day) => "Last 24 hours",
+                                None => "All time",
+                            };
+                            bar.child(
+                                Button::new("time-range")
+                                    .small()
+                                    .ghost()
+                                    .label(label)
+                                    .dropdown_caret(true)
+                                    .accessibility_label(format!(
+                                        "Time range for {}",
+                                        dimension.column
+                                    ))
+                                    .tooltip("Time range · Refresh updates the end time")
+                                    .disabled(
+                                        self.has_pending(cx) || self.preview_load.target.is_some(),
+                                    )
+                                    .dropdown_menu(move |mut menu, _, _| {
+                                        for (label, period) in [
+                                            ("All time", None),
+                                            ("Last hour", Some(RecentPeriod::Hour)),
+                                            ("Last 24 hours", Some(RecentPeriod::Day)),
+                                        ] {
+                                            let panel = panel.clone();
+                                            menu = menu.item(
+                                                PopupMenuItem::new(label)
+                                                    .checked(selected_period == period)
+                                                    .on_click(move |_, window, cx| {
+                                                        let _ = panel.update(cx, |panel, cx| {
+                                                            panel.set_recent_filter(
+                                                                period, window, cx,
+                                                            )
+                                                        });
+                                                    }),
+                                            );
+                                        }
+                                        menu
+                                    }),
+                            )
+                        },
                     )
                     .child(div().flex_1())
                     .when(change_count > 0 || self.edits.editing.is_some(), |bar| {

@@ -19,6 +19,21 @@ pub(crate) struct PreviewPage {
     pub(crate) offset: u64,
     pub(crate) next_cursor: Option<PreviewCursor>,
     pub(crate) stable_order: bool,
+    pub(crate) time_filter_end: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecentPeriod {
+    Hour,
+    Day,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PreviewTimeFilter {
+    pub(crate) column: String,
+    pub(crate) period: RecentPeriod,
+    /// UTC Unix milliseconds. The backend sets this on the first page.
+    pub(crate) end_millis: Option<i64>,
 }
 
 /// An opaque backend-owned continuation, valid only for the originating
@@ -62,6 +77,7 @@ pub(crate) struct PreviewRequest {
     pub(crate) offset: u64,
     pub(crate) last_page: bool,
     pub(crate) cursor: Option<PreviewCursor>,
+    pub(crate) time_filter: Option<PreviewTimeFilter>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

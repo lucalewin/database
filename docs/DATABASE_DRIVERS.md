@@ -15,6 +15,12 @@ page is available. If editing is supported, snapshot rows and columns must have
 the same order as the preview. Return no snapshot for read-only connections or
 unsupported tables.
 
+Backends may expose table time dimensions through `DatabaseMetadata`. Only mark
+`supports_recent_filter` when the backend implements the corresponding preview
+filter. Resolve an unset filter end using the server clock, return the resolved
+UTC time in `time_filter_end`, and preserve that fixed window across cursors and
+pages. Reject unsupported filters rather than silently returning unfiltered rows.
+
 `PreviewCursor` holds an opaque driver-owned value. A driver can put its own
 continuation token in it and recover that token when loading a later page. The
 connection manager binds cursors to the connection, schema, and table, and drops

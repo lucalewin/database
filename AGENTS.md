@@ -2,6 +2,8 @@
 
 ## Read first
 
+Read `docs/PRODUCT_PRINCIPLES.md` when planning or changing product behavior or UI.
+
 Before changing GPUI UI code, read `docs/GPUI_CONTEXT.md` and use the installed `gpui-kit` and `gpui-kit-design-guides` skills. Verify exact framework APIs in the installed 0.11.x source; do not invent GPUI methods from web/CSS/React conventions.
 
 ## Architecture

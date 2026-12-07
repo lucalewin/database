@@ -27,6 +27,7 @@ fn metadata_for_connection(connection: ConnectionConfig, database: &str, schema:
         databases: vec![database.into()],
         schemas: vec![schema.into()],
         tables: vec!["example".into()],
+        time_dimensions: BTreeMap::new(),
         columns: BTreeMap::from([(
             "example".into(),
             vec![ColumnMetadata {
@@ -61,6 +62,32 @@ fn empty_state(profiles_loading: bool) -> Session {
         error: None,
         latest_request: None,
     }
+}
+
+#[tokio::test]
+async fn time_dimensions_are_scoped_to_the_active_database_and_schema() {
+    use crate::database::driver::TimeDimension;
+    let mut state = empty_state(false);
+    let mut current = metadata(ConnectionTier::Local, "main", "public");
+    current.time_dimensions.insert(
+        "example".into(),
+        TimeDimension {
+            column: "observed_at".into(),
+            data_type: "timestamp with time zone".into(),
+            supports_recent_filter: true,
+        },
+    );
+    state.metadata = Some(current);
+    assert_eq!(
+        state
+            .time_dimension("main", "public", "example")
+            .unwrap()
+            .column,
+        "observed_at"
+    );
+    assert!(state.time_dimension("other", "public", "example").is_none());
+    assert!(state.time_dimension("main", "other", "example").is_none());
+    assert!(state.time_dimension("main", "public", "other").is_none());
 }
 
 #[tokio::test]

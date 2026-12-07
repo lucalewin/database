@@ -1,10 +1,14 @@
 # DB Viewer
 
+See [product principles](docs/PRODUCT_PRINCIPLES.md) and [potential features](docs/POTENTIAL_FEATURES.md) for the project's direction.
+
 ## Run locally
 
 Start the development-only PostgreSQL 17 instance with `docker compose up -d`, then run `cargo run -p viewer`. It binds to `127.0.0.1:5432` with database/user/password `dbviewer`/`dbviewer`/`dbviewer`, no TLS. The seed contains `public.customers`, `public.orders`, and `inventory.products` with sample rows and foreign keys.
 
 There is no built-in connection. Open the Connections menu in the top bar and choose **New connection…**. Use the connection name in the top bar to switch connections, then select an accessible database and schema; the active environment appears in the status bar. Select tables in Explorer to open preview tabs of up to 500 rows each. Selecting an already open table activates and refreshes its tab in the workspace's dock tab strip; tabs can be selected, rearranged, or closed independently using the close button or a middle click on the tab title. Each tab retains its original connection, database, and schema as a snapshot even when the top-bar selection changes. An in-progress preview is interrupted if its scope changes. The numbered column shows 1-based positions in the current preview, not stable database row identifiers; click a row number to select the row. Drag across cells to select a rectangular range, or use Shift-click or Shift-arrow keys to extend a selection. Press `Ctrl+C` while the table is focused to copy selected values as CSV without headers or row numbers; a single column uses newlines rather than comma separators between rows. CSV quoting preserves commas, quotes, and line breaks in values. SQL NULL is copied as `NULL`. Copied values are not sanitized for spreadsheet formulas, so treat untrusted data carefully when pasting into spreadsheet software. The preview has no guaranteed ordering, and large values can consume significant memory. SQL NULL is shown as `NULL`; PostgreSQL's JSON conversion is used to display other values. Reselect a connection to retry an initial connection error, and select a table again to retry its preview. The current window does not expose a metadata refresh command; restart the app to reload metadata.
+
+When TimescaleDB metadata is available, a hypertable preview identifies its primary time column. For `timestamp with time zone` dimensions, the time-range menu offers **All time**, **Last hour**, and **Last 24 hours**. Recent ranges use the database server's clock and stay fixed while paging; Refresh starts a new range. Other dimension types remain browsable without these shortcuts.
 
 ## Editing table previews
 

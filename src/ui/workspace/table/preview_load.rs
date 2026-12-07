@@ -7,7 +7,9 @@ use gpui_kit::{AppContext as _, Context, Window};
 use std::time::Instant;
 use tokio::task::AbortHandle;
 
-use crate::database::table::{PREVIEW_PAGE_SIZE, PreviewRequest, PreviewSort};
+use crate::database::table::{
+    PREVIEW_PAGE_SIZE, PreviewRequest, PreviewSort, PreviewTimeFilter, RecentPeriod,
+};
 use crate::session::RequestKind;
 use crate::ui::explorer::DatabaseTarget;
 use crate::ui::workspace::TableTarget;
@@ -74,6 +76,7 @@ impl TableTab {
             offset: 0,
             last_page: false,
             cursor: None,
+            time_filter: self.request.time_filter.clone(),
         };
         let target = self.tab_target.clone();
         self.load_table(
@@ -84,6 +87,64 @@ impl TableTab {
             window,
             cx,
         );
+    }
+
+    pub(crate) fn set_recent_filter(
+        &mut self,
+        period: Option<RecentPeriod>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_pending(cx) || self.preview_load.target.is_some() {
+            return;
+        }
+        let dimension = self
+            .session
+            .read(cx)
+            .time_dimension(
+                self.tab_target.database.name(),
+                &self.tab_target.schema,
+                &self.tab_target.name,
+            )
+            .cloned();
+        let filter = match period {
+            Some(period) => {
+                let Some(dimension) =
+                    dimension.filter(|dimension| dimension.supports_recent_filter)
+                else {
+                    return;
+                };
+                Some(PreviewTimeFilter {
+                    column: dimension.column,
+                    period,
+                    end_millis: None,
+                })
+            }
+            None => None,
+        };
+        let mut request = self.request.clone();
+        request.time_filter = filter;
+        request.offset = 0;
+        request.last_page = false;
+        request.cursor = None;
+        let target = self.tab_target.clone();
+        self.load_table(
+            target.database,
+            target.schema,
+            target.name,
+            request,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn refresh_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(filter) = &self.request.time_filter {
+            self.set_recent_filter(Some(filter.period), window, cx);
+        } else {
+            let target = self.tab_target.clone();
+            self.open_table(target.database, target.schema, target.name, window, cx);
+        }
     }
 
     pub(crate) fn change_page(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -212,7 +273,7 @@ impl TableTab {
                 let target = this.preview_load.target.take();
                 match result {
                     Ok(page) => {
-                        if this.request.sort != request.sort { this.page_cursors.clear(); }
+                        if this.request.sort != request.sort || this.request.time_filter != request.time_filter { this.page_cursors.clear(); }
                         let mut preview = page.preview;
                         let mut edit_snapshot = page.snapshot;
                         let offset = page.offset;
@@ -222,6 +283,7 @@ impl TableTab {
                         }
                         this.stable_order = page.stable_order;
                         this.request = request;
+                        if let Some(filter) = &mut this.request.time_filter { filter.end_millis = page.time_filter_end; }
                         this.request.offset = offset;
                         this.request.last_page = false;
                         this.has_more = preview.rows.len() > PREVIEW_PAGE_SIZE;

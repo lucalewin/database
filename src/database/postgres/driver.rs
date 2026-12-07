@@ -9,7 +9,9 @@ use crate::{
         postgres::{ConnectionConfig, connect_direct},
     },
     database::{
-        driver::{ColumnMetadata, DatabaseConnection, DatabaseDriver, DatabaseMetadata},
+        driver::{
+            ColumnMetadata, DatabaseConnection, DatabaseDriver, DatabaseMetadata, TimeDimension,
+        },
         query::QueryOutput,
         table::{ApplyError, EditSnapshot, PreviewPage, PreviewRequest, StagedEdits},
     },
@@ -85,16 +87,18 @@ impl DatabaseConnection for PostgresConnection {
                         .unwrap_or_default()
                 };
 
-            let tables = if schema.is_empty() {
-                Vec::new()
+            let (tables, has_timescaledb) = if schema.is_empty() {
+                (Vec::new(), false)
             } else {
-                sqlx::query_scalar::<_, String>(
-                    "SELECT c.relname::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'f') AND pg_catalog.has_schema_privilege(n.oid, 'USAGE') AND (pg_catalog.has_table_privilege(c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') OR pg_catalog.has_any_column_privilege(c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')) ORDER BY c.relname",
+                let rows = sqlx::query_as::<_, (String, bool)>(
+                    "SELECT c.relname::text, EXISTS(SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'timescaledb') FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'f') AND pg_catalog.has_schema_privilege(n.oid, 'USAGE') AND (pg_catalog.has_table_privilege(c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') OR pg_catalog.has_any_column_privilege(c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')) ORDER BY c.relname",
                 )
                 .bind(&schema)
                 .fetch_all(&self.pool)
                 .await
-                .map_err(|_| "Failed to load tables".to_owned())?
+                .map_err(|_| "Failed to load tables".to_owned())?;
+                let enabled = rows.first().is_some_and(|(_, enabled)| *enabled);
+                (rows.into_iter().map(|(name, _)| name).collect(), enabled)
             };
 
             let columns = if schema.is_empty() {
@@ -172,12 +176,40 @@ impl DatabaseConnection for PostgresConnection {
                 columns
             };
 
+            let mut time_dimensions = BTreeMap::new();
+            if has_timescaledb {
+                // Optional capability: unavailable views or permissions must
+                // not prevent ordinary PostgreSQL browsing.
+                let dimensions = sqlx::query_as::<_, (String, String, String, bool)>(
+                    "SELECT hypertable_name::text, column_name::text, column_type::text, \
+                     column_type = 'pg_catalog.timestamptz'::regtype \
+                     FROM timescaledb_information.dimensions \
+                     WHERE hypertable_schema = $1 AND dimension_number = 1 AND dimension_type = 'Time'",
+                ).bind(&schema).fetch_all(&self.pool).await.unwrap_or_default();
+                for (table, column, data_type, supports_recent_filter) in dimensions {
+                    if tables.contains(&table)
+                        && columns
+                            .get(&table)
+                            .is_some_and(|columns| columns.iter().any(|entry| entry.name == column))
+                    {
+                        time_dimensions.insert(
+                            table,
+                            TimeDimension {
+                                column,
+                                data_type,
+                                supports_recent_filter,
+                            },
+                        );
+                    }
+                }
+            }
             Ok(DatabaseMetadata {
                 schema,
                 databases,
                 schemas,
                 tables,
                 columns,
+                time_dimensions,
             })
         })
     }

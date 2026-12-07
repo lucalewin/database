@@ -71,6 +71,16 @@ pub(crate) struct DatabaseMetadata {
     pub(crate) schemas: Vec<String>,
     pub(crate) tables: Vec<String>,
     pub(crate) columns: BTreeMap<String, Vec<ColumnMetadata>>,
+    pub(crate) time_dimensions: BTreeMap<String, TimeDimension>,
+}
+
+/// A table's primary time dimension. Relative filters are offered only when
+/// the backend can compare it against an absolute UTC instant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TimeDimension {
+    pub(crate) column: String,
+    pub(crate) data_type: String,
+    pub(crate) supports_recent_filter: bool,
 }
 
 /// A configured backend capable of opening a connection to a database.

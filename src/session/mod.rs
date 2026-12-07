@@ -10,7 +10,7 @@ use gpui_kit::{AsyncApp, Context, EventEmitter};
 use tokio::runtime::Handle;
 
 use crate::connection::manager::{ConnectionManager, ManagedConnection};
-use crate::database::driver::ColumnMetadata;
+use crate::database::driver::{ColumnMetadata, TimeDimension};
 
 use crate::connection::postgres::{
     ConnectionConfig, PreparedProfile, PreparedProfileEdit, ProfileChanges, ProfileSaveResult,
@@ -74,6 +74,7 @@ struct Metadata {
     schemas: Vec<String>,
     tables: Vec<String>,
     columns: BTreeMap<String, Vec<ColumnMetadata>>,
+    time_dimensions: BTreeMap<String, TimeDimension>,
 }
 
 /// Retained metadata for the active PostgreSQL connection.
@@ -395,6 +396,19 @@ impl Session {
         self.metadata.as_ref().map(|metadata| &metadata.columns)
     }
 
+    pub(crate) fn time_dimension(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> Option<&TimeDimension> {
+        let metadata = self.metadata.as_ref()?;
+        if metadata.database != database || metadata.schema != schema {
+            return None;
+        }
+        metadata.time_dimensions.get(table)
+    }
+
     pub(crate) fn quality_connection(&self) -> Option<ManagedConnection> {
         self.metadata
             .as_ref()
@@ -647,5 +661,6 @@ async fn load_metadata(
         schemas: metadata.schemas,
         tables: metadata.tables,
         columns: metadata.columns,
+        time_dimensions: metadata.time_dimensions,
     })
 }

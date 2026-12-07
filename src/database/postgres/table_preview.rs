@@ -1,7 +1,8 @@
 use sqlx::{AssertSqlSafe, PgPool, Row};
 
 use crate::database::table::{
-    PREVIEW_PAGE_SIZE, PreviewCursor, PreviewPage, PreviewRequest, PreviewSort, TablePreview,
+    PREVIEW_PAGE_SIZE, PreviewCursor, PreviewPage, PreviewRequest, PreviewSort, PreviewTimeFilter,
+    RecentPeriod, TablePreview,
 };
 
 use super::table_edits::{EditRow, EditSnapshot};
@@ -20,6 +21,7 @@ struct PostgresCursor {
     columns: Vec<String>,
     values: Vec<String>,
     sort: Option<PreviewSort>,
+    time_filter: Option<PreviewTimeFilter>,
 }
 
 // Non-null values use PostgreSQL's JSON conversion, which may not preserve
@@ -162,13 +164,45 @@ pub(crate) async fn load_preview(
         String::new()
     };
     let keyset = supports_keyset(&cursor_columns, &request);
+    let mut time_filter = request.time_filter.clone();
+    if let Some(filter) = &mut time_filter {
+        if !metadata.columns.iter().any(|column| {
+            column.name == filter.column
+                && column.type_schema == "pg_catalog"
+                && column.type_name == "timestamptz"
+        }) {
+            return Err(
+                "The time filter column is missing or is not a timestamp with time zone.".into(),
+            );
+        }
+        if filter.end_millis.is_none() {
+            filter.end_millis = Some(
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT (extract(epoch from statement_timestamp()) * 1000)::bigint",
+                )
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(|error| format!("Failed to establish time range: {error}"))?,
+            );
+        }
+    }
     let (offset, last_page_rows) = if request.last_page {
+        let filter_sql = time_filter
+            .as_ref()
+            .map(|filter| time_filter_predicate(filter, 3))
+            .transpose()?
+            .unwrap_or_default();
         let count_sql = format!(
-            "SELECT count(*) FROM {qualified} AS t WHERE pg_catalog.to_regclass($1)::oid::bigint = $2"
+            "SELECT count(*) FROM {qualified} AS t WHERE pg_catalog.to_regclass($1)::oid::bigint = $2{filter_sql}"
         );
-        let count: i64 = sqlx::query_scalar(AssertSqlSafe(count_sql))
+        let mut count_query = sqlx::query_scalar(AssertSqlSafe(count_sql))
             .bind(&qualified)
-            .bind(relation)
+            .bind(relation);
+        if let Some(filter) = &time_filter {
+            count_query = count_query
+                .bind(filter.end_millis.expect("time range end is resolved") as f64 / 1000.);
+        }
+        let count: i64 = count_query
             .fetch_one(&mut *transaction)
             .await
             .map_err(|error| format!("Failed to count rows for {context}: {error}"))?;
@@ -198,6 +232,7 @@ pub(crate) async fn load_preview(
                 && !request.last_page
                 && cursor.relation == relation
                 && cursor.sort == request.sort
+                && cursor.time_filter == time_filter
                 && cursor.columns
                     == cursor_columns
                         .iter()
@@ -217,13 +252,19 @@ pub(crate) async fn load_preview(
         cursor_predicate(
             &cursor_columns,
             request.sort.as_ref().is_some_and(|sort| sort.descending),
+            if time_filter.is_some() { 6 } else { 5 },
         )?
     } else {
         String::new()
     };
+    let filter_sql = time_filter
+        .as_ref()
+        .map(|filter| time_filter_predicate(filter, 5))
+        .transpose()?
+        .unwrap_or_default();
     let sql = format!(
         "SELECT {selection}{edit_selection}{cursor_selection} FROM {qualified} AS t \
-         WHERE pg_catalog.to_regclass($1)::oid::bigint = $2{predicate}{order} LIMIT $3 OFFSET $4"
+         WHERE pg_catalog.to_regclass($1)::oid::bigint = $2{filter_sql}{predicate}{order} LIMIT $3 OFFSET $4"
     );
     let mut query = sqlx::query(AssertSqlSafe(sql))
         .bind(&qualified)
@@ -238,6 +279,9 @@ pub(crate) async fn load_preview(
         } else {
             offset
         });
+    if let Some(filter) = &time_filter {
+        query = query.bind(filter.end_millis.expect("time range end is resolved") as f64 / 1000.);
+    }
     if let Some(cursor) = cursor {
         for value in &cursor.values {
             query = query.bind(value);
@@ -281,6 +325,7 @@ pub(crate) async fn load_preview(
                 .collect(),
             values,
             sort: request.sort.clone(),
+            time_filter: time_filter.clone(),
         }))
     } else {
         None
@@ -362,7 +407,19 @@ pub(crate) async fn load_preview(
         next_cursor,
         stable_order: !cursor_columns.is_empty()
             || request.sort.is_some() && matches!(relation_kind.as_str(), "r" | "p"),
+        time_filter_end: time_filter.and_then(|filter| filter.end_millis),
     })
+}
+
+fn time_filter_predicate(filter: &PreviewTimeFilter, parameter: usize) -> Result<String, String> {
+    let column = quote_identifier(&filter.column)?;
+    let interval = match filter.period {
+        RecentPeriod::Hour => "1 hour",
+        RecentPeriod::Day => "24 hours",
+    };
+    Ok(format!(
+        " AND t.{column} >= pg_catalog.to_timestamp(${parameter}::double precision) - INTERVAL '{interval}' AND t.{column} < pg_catalog.to_timestamp(${parameter}::double precision)"
+    ))
 }
 
 pub(super) fn quote_identifier(identifier: &str) -> Result<String, String> {
@@ -400,6 +457,7 @@ mod tests {
             offset: 500,
             last_page: false,
             cursor: None,
+            time_filter: None,
         };
         assert_eq!(
             preview_order(&columns, "r", &[], &request).unwrap(),
@@ -436,7 +494,7 @@ mod tests {
             " ORDER BY t.\"event time\" ASC, t.\"i\"\"d\" ASC"
         );
         assert_eq!(
-            cursor_predicate(&keys, false).unwrap(),
+            cursor_predicate(&keys, false, 5).unwrap(),
             " AND ROW(t.\"event time\", t.\"i\"\"d\") > ROW($5::text::\"pg_catalog\".\"timestamptz\", $6::text::\"pg_catalog\".\"int8\")"
         );
         assert!(supports_keyset(&keys, &request));
@@ -450,13 +508,36 @@ mod tests {
                 .unwrap()
                 .ends_with("t.\"event time\" DESC, t.\"i\"\"d\" DESC")
         );
-        assert!(cursor_predicate(&keys, true).unwrap().contains(") < ROW("));
+        assert!(
+            cursor_predicate(&keys, true, 5)
+                .unwrap()
+                .contains(") < ROW(")
+        );
+        assert!(
+            cursor_predicate(&keys, false, 6)
+                .unwrap()
+                .contains("$6::text")
+        );
         request.sort.as_mut().unwrap().column = "other".into();
         assert!(!supports_keyset(&keys, &request));
         assert_eq!(
             preview_order(&columns, "r", &[], &PreviewRequest::default()).unwrap(),
             ""
         );
+    }
+
+    #[test]
+    fn recent_filter_quotes_column_and_uses_a_bounded_window() {
+        let filter = PreviewTimeFilter {
+            column: "event\"time".into(),
+            period: RecentPeriod::Hour,
+            end_millis: Some(1_000_000),
+        };
+        let sql = time_filter_predicate(&filter, 5).unwrap();
+        assert!(sql.contains("t.\"event\"\"time\" >="));
+        assert!(sql.contains("INTERVAL '1 hour'"));
+        assert!(sql.contains("t.\"event\"\"time\" <"));
+        assert_eq!(sql.matches("$5::double precision").count(), 2);
     }
 
     #[tokio::test]
@@ -480,8 +561,8 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query(AssertSqlSafe(format!("CREATE TABLE {schema}.items (bucket int NOT NULL, id int NOT NULL, value text, PRIMARY KEY (bucket, id))"))).execute(&pool).await.unwrap();
-        sqlx::query(AssertSqlSafe(format!("INSERT INTO {schema}.items SELECT (g-1)/250, g, 'row-' || g FROM generate_series(1, 1002) g"))).execute(&pool).await.unwrap();
+        sqlx::query(AssertSqlSafe(format!("CREATE TABLE {schema}.items (bucket int NOT NULL, id int NOT NULL, value text, observed_at timestamptz, PRIMARY KEY (bucket, id))"))).execute(&pool).await.unwrap();
+        sqlx::query(AssertSqlSafe(format!("INSERT INTO {schema}.items SELECT (g-1)/250, g, 'row-' || g, to_timestamp(g) FROM generate_series(1, 1002) g"))).execute(&pool).await.unwrap();
         sqlx::query(AssertSqlSafe(format!(
             "CREATE TABLE {schema}.no_key (id int)"
         )))
@@ -588,6 +669,57 @@ mod tests {
         .unwrap();
         assert_eq!(last_desc.preview.rows[0][1].as_deref(), Some("2"));
         assert_eq!(last_desc.preview.rows[1][1].as_deref(), Some("1"));
+        let filter = PreviewTimeFilter {
+            column: "observed_at".into(),
+            period: RecentPeriod::Hour,
+            end_millis: Some(1_000_000),
+        };
+        let filtered = load_preview(
+            &pool,
+            &schema,
+            "items",
+            true,
+            PreviewRequest {
+                time_filter: Some(filter.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(filtered.time_filter_end, Some(1_000_000));
+        assert_eq!(filtered.preview.rows.len(), 501);
+        let next = load_preview(
+            &pool,
+            &schema,
+            "items",
+            true,
+            PreviewRequest {
+                time_filter: Some(filter.clone()),
+                offset: 500,
+                cursor: filtered.next_cursor,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(next.preview.rows.len(), 499);
+        assert_eq!(next.preview.rows[0][1].as_deref(), Some("501"));
+        assert_eq!(next.preview.rows.last().unwrap()[1].as_deref(), Some("999"));
+        let last_filtered = load_preview(
+            &pool,
+            &schema,
+            "items",
+            false,
+            PreviewRequest {
+                time_filter: Some(filter),
+                last_page: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(last_filtered.offset, 500);
+        assert_eq!(last_filtered.preview.rows.len(), 499);
         let no_key = load_preview(&pool, &schema, "no_key", false, PreviewRequest::default())
             .await
             .unwrap();

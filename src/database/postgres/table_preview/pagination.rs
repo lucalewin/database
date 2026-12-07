@@ -14,7 +14,11 @@ pub(crate) fn supports_keyset(keys: &[CursorColumn], request: &PreviewRequest) -
             .is_none_or(|sort| sort.column == keys[0].name)
 }
 
-pub(crate) fn cursor_predicate(keys: &[CursorColumn], descending: bool) -> Result<String, String> {
+pub(crate) fn cursor_predicate(
+    keys: &[CursorColumn],
+    descending: bool,
+    first_parameter: usize,
+) -> Result<String, String> {
     let columns = keys
         .iter()
         .map(|key| quote_identifier(&key.name).map(|name| format!("t.{name}")))
@@ -26,7 +30,7 @@ pub(crate) fn cursor_predicate(keys: &[CursorColumn], descending: bool) -> Resul
         .map(|(index, key)| {
             Ok(format!(
                 "${}::text::{}.{}",
-                index + 5,
+                index + first_parameter,
                 quote_identifier(&key.type_schema)?,
                 quote_identifier(&key.type_name)?
             ))

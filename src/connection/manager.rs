@@ -244,6 +244,7 @@ mod tests {
                     databases: vec![self.database.clone()],
                     schemas: Vec::new(),
                     tables: vec!["example".into()],
+                    time_dimensions: std::collections::BTreeMap::new(),
                     columns: std::collections::BTreeMap::from([(
                         "example".into(),
                         vec![crate::database::driver::ColumnMetadata {
@@ -336,6 +337,7 @@ mod tests {
                     offset: 0,
                     next_cursor: None,
                     stable_order: false,
+                    time_filter_end: None,
                 })
             })
         }
@@ -426,6 +428,7 @@ mod tests {
                         offset: 0,
                         next_cursor: Some(PreviewCursor::new(42_u32)),
                         stable_order: true,
+                        time_filter_end: None,
                     })
                 })
             }
