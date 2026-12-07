@@ -1,4 +1,7 @@
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 #[cfg(test)]
 mod tests;
@@ -36,6 +39,32 @@ enum ConnectionSelection {
     Unchanged,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequestKind {
+    Metadata,
+    Table,
+    Sql,
+    Apply,
+}
+
+impl RequestKind {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Metadata => "Metadata",
+            Self::Table => "Table",
+            Self::Sql => "SQL",
+            Self::Apply => "Apply changes",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RequestTiming {
+    pub(crate) kind: RequestKind,
+    pub(crate) elapsed: Duration,
+    finished: Instant,
+}
+
 struct Metadata {
     connection: ConnectionConfig,
     session: ManagedConnection,
@@ -61,6 +90,7 @@ pub struct Session {
     revision: u64,
     loading: bool,
     error: Option<String>,
+    latest_request: Option<RequestTiming>,
 }
 
 impl Session {
@@ -113,6 +143,44 @@ impl Session {
             revision: 0,
             loading: false,
             error: None,
+            latest_request: None,
+        }
+    }
+
+    pub(crate) fn latest_request(&self) -> Option<RequestTiming> {
+        self.latest_request
+    }
+
+    pub(crate) fn record_request(
+        &mut self,
+        kind: RequestKind,
+        started: Instant,
+        finished: Instant,
+        cx: &mut Context<Self>,
+    ) {
+        if self.update_latest_request(kind, started, finished) {
+            cx.notify();
+        }
+    }
+
+    fn update_latest_request(
+        &mut self,
+        kind: RequestKind,
+        started: Instant,
+        finished: Instant,
+    ) -> bool {
+        if self
+            .latest_request
+            .is_none_or(|latest| finished >= latest.finished)
+        {
+            self.latest_request = Some(RequestTiming {
+                kind,
+                elapsed: finished.saturating_duration_since(started),
+                finished,
+            });
+            true
+        } else {
+            false
         }
     }
 
@@ -460,19 +528,22 @@ impl Session {
         self.error = None;
         cx.notify();
 
+        let started = Instant::now();
         let task = self.runtime.spawn(async move {
-            load_metadata(connection, database, schema, session, require_schema).await
+            let result = load_metadata(connection, database, schema, session, require_schema).await;
+            (result, Instant::now())
         });
         cx.spawn(async move |this, cx: &mut AsyncApp| {
-            let result = task
+            let (result, finished) = task
                 .await
-                .unwrap_or_else(|_| Err("Metadata task failed".to_owned()));
+                .unwrap_or_else(|_| (Err("Metadata task failed".to_owned()), Instant::now()));
             let _ = this.update(cx, |state, cx| {
                 let writer = state.remember_writer.clone();
                 let mut pending = None;
                 if let Some(event) = state.finish_and_remember(revision, result, |id| {
                     pending = Some((id.to_owned(), writer.enqueue(id.to_owned())));
                 }) {
+                    state.record_request(RequestKind::Metadata, started, finished, cx);
                     cx.emit(event);
                     if let Some((id, task)) = pending {
                         cx.spawn(async move |this, cx: &mut AsyncApp| {

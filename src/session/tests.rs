@@ -59,7 +59,34 @@ fn empty_state(profiles_loading: bool) -> Session {
         revision: 0,
         loading: false,
         error: None,
+        latest_request: None,
     }
+}
+
+#[tokio::test]
+async fn request_timing_keeps_the_most_recent_completion() {
+    use crate::session::RequestKind;
+    use std::time::{Duration, Instant};
+    let mut state = empty_state(false);
+    let started = Instant::now();
+    assert!(state.update_latest_request(
+        RequestKind::Sql,
+        started,
+        started + Duration::from_millis(50)
+    ));
+    assert!(state.update_latest_request(
+        RequestKind::Table,
+        started,
+        started + Duration::from_millis(70)
+    ));
+    assert!(!state.update_latest_request(
+        RequestKind::Metadata,
+        started,
+        started + Duration::from_millis(60)
+    ));
+    let latest = state.latest_request().unwrap();
+    assert_eq!(latest.kind, RequestKind::Table);
+    assert_eq!(latest.elapsed, Duration::from_millis(70));
 }
 
 #[tokio::test]
@@ -156,6 +183,7 @@ async fn remembers_only_successful_current_completions() {
         revision: 2,
         loading: true,
         error: None,
+        latest_request: None,
     };
     let mut remembered = "old".to_owned();
     assert_eq!(
@@ -210,6 +238,7 @@ async fn switching_profiles_with_the_same_tier_keeps_identity_distinct() {
         revision: 1,
         loading: false,
         error: None,
+        latest_request: None,
     };
     let connection = match state.prepare_connection_selection("another") {
         ConnectionSelection::Load(connection) => connection,
@@ -233,6 +262,7 @@ async fn query_connection_rejects_production_and_pending_or_missing_connections(
         revision: 0,
         loading: false,
         error: None,
+        latest_request: None,
     };
     assert!(state.query_connection().is_none());
     state.metadata = Some(metadata(ConnectionTier::Local, "app", "public"));
@@ -258,6 +288,7 @@ async fn selecting_active_tier_cancels_pending_switch_even_with_matching_names()
         revision: 42,
         loading: true,
         error: None,
+        latest_request: None,
     };
     assert!(matches!(
         state.prepare_connection_selection("local"),
@@ -287,6 +318,7 @@ async fn unavailable_tier_cancels_pending_switch_and_keeps_snapshot() {
         revision: 5,
         loading: true,
         error: None,
+        latest_request: None,
     };
     assert!(state.connection_config("local").is_some());
     assert!(state.connection_config("production").is_none());
@@ -325,6 +357,7 @@ async fn switch_commits_tier_with_same_database_and_schema() {
         revision: 1,
         loading: true,
         error: None,
+        latest_request: None,
     };
     let connection = match state.prepare_connection_selection("staging") {
         ConnectionSelection::Load(connection) => connection,
@@ -402,6 +435,7 @@ async fn stale_completions_cannot_replace_state_or_finish_loading() {
         revision: 2,
         loading: true,
         error: None,
+        latest_request: None,
     };
     assert!(!state.finish(1, Ok(metadata(ConnectionTier::Staging, "stale", "other"))));
     assert!(!state.finish(1, Err("stale error".into())));
@@ -432,6 +466,7 @@ async fn failure_preserves_the_last_successful_snapshot() {
         revision: 1,
         loading: true,
         error: None,
+        latest_request: None,
     };
     assert!(state.finish(1, Err("connection failed".into())));
     assert!(!state.loading());
@@ -454,6 +489,7 @@ async fn initial_failure_does_not_invent_a_selection() {
         revision: 1,
         loading: true,
         error: None,
+        latest_request: None,
     };
     assert!(state.finish(1, Err("connection failed".into())));
     assert_eq!(state.active_connection_tier(), None);

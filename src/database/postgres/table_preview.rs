@@ -1,10 +1,34 @@
+use serde::Deserialize;
 use sqlx::{AssertSqlSafe, PgPool, Postgres, Row, Transaction};
 
-use crate::database::table::{PreviewRequest, TablePreview};
+use crate::database::table::{PreviewCursor, PreviewRequest, PreviewSort, TablePreview};
 
 use super::table_edits::{EditColumn, EditRow, EditSnapshot};
 
 pub(super) const MAX_PREVIEW_ROWS: i64 = 500;
+
+pub(crate) struct PostgresPreviewPage {
+    pub(crate) preview: TablePreview,
+    pub(crate) snapshot: Option<EditSnapshot>,
+    pub(crate) offset: u64,
+    pub(crate) next_cursor: Option<PreviewCursor>,
+    pub(crate) stable_order: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CursorColumn {
+    name: String,
+    type_schema: String,
+    type_name: String,
+}
+
+#[derive(Deserialize)]
+struct PreviewMetadata {
+    matches_relation: bool,
+    columns: Vec<(String, String, String, bool, bool)>,
+    cursor_columns: Vec<(String, String, String)>,
+    postgis_schema: Option<String>,
+}
 
 // Non-null values use PostgreSQL's JSON conversion, which may not preserve
 // the original textual form. JSON null remains distinct from SQL NULL.
@@ -14,7 +38,7 @@ pub(crate) async fn load_editable_preview(
     table: &str,
     allow_editing: bool,
     request: PreviewRequest,
-) -> Result<(TablePreview, Option<EditSnapshot>, u64), String> {
+) -> Result<PostgresPreviewPage, String> {
     load_preview(pool, schema, table, allow_editing, request).await
 }
 
@@ -24,7 +48,7 @@ async fn load_preview(
     table: &str,
     allow_editing: bool,
     request: PreviewRequest,
-) -> Result<(TablePreview, Option<EditSnapshot>, u64), String> {
+) -> Result<PostgresPreviewPage, String> {
     let qualified = format!("{}.{}", quote_identifier(schema)?, quote_identifier(table)?);
     let context = format!("{schema:?}.{table:?}");
     let mut transaction = pool
@@ -32,19 +56,15 @@ async fn load_preview(
         .await
         .map_err(|error| format!("Failed to start preview for {context}: {error}"))?;
 
-    sqlx::query("SET TRANSACTION READ ONLY")
+    sqlx::raw_sql("SET TRANSACTION READ ONLY; SET LOCAL statement_timeout = '15s'")
         .execute(&mut *transaction)
         .await
         .map_err(|error| format!("Failed to start readonly preview for {context}: {error}"))?;
-    sqlx::query("SET LOCAL statement_timeout = '15s'")
-        .execute(&mut *transaction)
-        .await
-        .map_err(|error| format!("Failed to set preview timeout for {context}: {error}"))?;
 
     // Look up the exact names before interpolating them: PostgreSQL truncates
     // overlong SQL identifiers, which must not select a similarly named table.
-    let relation: Option<i64> = sqlx::query_scalar(
-        "SELECT c.oid::bigint FROM pg_catalog.pg_class c \
+    let relation: Option<(i64, String)> = sqlx::query_as(
+        "SELECT c.oid::bigint, c.relkind::text FROM pg_catalog.pg_class c \
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
          WHERE n.nspname::text = $1 AND c.relname::text = $2 \
          AND c.relkind IN ('r', 'p', 'f')",
@@ -54,7 +74,8 @@ async fn load_preview(
     .fetch_optional(&mut *transaction)
     .await
     .map_err(|error| format!("Failed to find table {context}: {error}"))?;
-    let relation = relation.ok_or_else(|| format!("Table {context} no longer exists"))?;
+    let (relation, relation_kind) =
+        relation.ok_or_else(|| format!("Table {context} no longer exists"))?;
 
     // A SELECT takes the same access-share lock without requiring table-level
     // privileges or rejecting foreign tables, unlike an explicit LOCK TABLE.
@@ -64,52 +85,31 @@ async fn load_preview(
         .await
         .map_err(|error| format!("Failed to access table {context} for preview: {error}"))?;
 
-    let locked_relation: Option<i64> = sqlx::query_scalar(
-        "SELECT c.oid::bigint FROM pg_catalog.pg_class c \
-         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-         WHERE n.nspname::text = $1 AND c.relname::text = $2 \
-         AND c.relkind IN ('r', 'p', 'f')",
-    )
-    .bind(schema)
-    .bind(table)
-    .fetch_optional(&mut *transaction)
-    .await
-    .map_err(|error| format!("Failed to verify table {context}: {error}"))?;
-    if locked_relation != Some(relation) {
+    let metadata = load_preview_metadata(&mut transaction, relation, schema, table).await?;
+    if !metadata.matches_relation {
         return Err(format!("Table {context} changed while loading its preview"));
     }
-
-    let column_metadata: Vec<(String, String)> = sqlx::query_as(
-        "SELECT a.attname::text, t.typname::text FROM pg_catalog.pg_attribute a \
-         JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
-         WHERE a.attrelid::bigint = $1 AND a.attnum > 0 AND NOT a.attisdropped \
-         ORDER BY a.attnum",
-    )
-    .bind(relation)
-    .fetch_all(&mut *transaction)
-    .await
-    .map_err(|error| format!("Failed to load columns for {context}: {error}"))?;
-    let spatial_columns: Vec<bool> = column_metadata
+    let spatial_columns: Vec<bool> = metadata
+        .columns
         .iter()
-        .map(|(_, type_name)| matches!(type_name.as_str(), "geometry" | "geography"))
+        .map(|(_, _, type_name, _, _)| matches!(type_name.as_str(), "geometry" | "geography"))
         .collect();
-    let columns: Vec<String> = column_metadata.into_iter().map(|(name, _)| name).collect();
-    let relation_kind: String =
-        sqlx::query_scalar("SELECT relkind::text FROM pg_catalog.pg_class WHERE oid::bigint = $1")
-            .bind(relation)
-            .fetch_one(&mut *transaction)
-            .await
-            .map_err(|error| format!("Failed to inspect table {context}: {error}"))?;
+    let columns: Vec<String> = metadata
+        .columns
+        .iter()
+        .map(|(name, _, _, _, _)| name.clone())
+        .collect();
+    let cursor_columns = metadata
+        .cursor_columns
+        .into_iter()
+        .map(|(name, type_schema, type_name)| CursorColumn {
+            name,
+            type_schema,
+            type_name,
+        })
+        .collect::<Vec<_>>();
     let postgis_function = if spatial_columns.contains(&true) {
-        let schema: Option<String> = sqlx::query_scalar(
-            "SELECT n.nspname::text FROM pg_catalog.pg_extension e \
-             JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace \
-             WHERE e.extname = 'postgis'",
-        )
-        .fetch_optional(&mut *transaction)
-        .await
-        .map_err(|error| format!("Failed to locate PostGIS for {context}: {error}"))?;
-        let schema = schema.ok_or_else(|| {
+        let schema = metadata.postgis_schema.ok_or_else(|| {
             format!("PostGIS columns exist for {context}, but the extension is unavailable")
         })?;
         Some(format!(
@@ -121,8 +121,32 @@ async fn load_preview(
         None
     };
 
-    let edit_metadata = if allow_editing {
-        editable_metadata(&mut transaction, relation).await?
+    let edit_metadata = if allow_editing && relation_kind == "r" {
+        let keys = metadata
+            .columns
+            .iter()
+            .filter(|(_, _, _, _, key)| *key)
+            .map(|(name, _, _, _, _)| name.clone())
+            .collect::<Vec<_>>();
+        if keys.is_empty() {
+            None
+        } else {
+            let edit_columns: Vec<EditColumn> = metadata
+                .columns
+                .iter()
+                .map(|(name, schema, typ, writable, _)| EditColumn {
+                    name: name.clone(),
+                    editable_type: writable.then(|| {
+                        format!(
+                            "{}.{}",
+                            quote_identifier(schema).expect("PostgreSQL catalog schema is valid"),
+                            quote_identifier(typ).expect("PostgreSQL catalog type is valid")
+                        )
+                    }),
+                })
+                .collect();
+            Some((edit_columns, keys))
+        }
     } else {
         None
     };
@@ -187,8 +211,8 @@ async fn load_preview(
     } else {
         String::new()
     };
-    let order = preview_order(&columns, &relation_kind, &request)?;
-    let offset = if request.last_page {
+    let keyset = supports_keyset(&cursor_columns, &request);
+    let (offset, last_page_rows) = if request.last_page {
         let count_sql = format!(
             "SELECT count(*) FROM {qualified} AS t WHERE pg_catalog.to_regclass($1)::oid::bigint = $2"
         );
@@ -198,22 +222,80 @@ async fn load_preview(
             .fetch_one(&mut *transaction)
             .await
             .map_err(|error| format!("Failed to count rows for {context}: {error}"))?;
-        last_page_offset(count)
+        let offset = last_page_offset(count);
+        (offset, Some(count - offset))
     } else {
-        i64::try_from(request.offset).map_err(|_| "Preview offset is too large")?
+        (
+            i64::try_from(request.offset).map_err(|_| "Preview offset is too large")?,
+            None,
+        )
+    };
+    let reverse_last = keyset && last_page_rows.is_some();
+    let mut order_request = request.clone();
+    if reverse_last {
+        order_request.sort = Some(PreviewSort {
+            column: cursor_columns[0].name.clone(),
+            descending: !request.sort.as_ref().is_some_and(|sort| sort.descending),
+        });
+    }
+    let order = preview_order(&columns, &relation_kind, &cursor_columns, &order_request)?;
+    let cursor = request.cursor.as_ref().filter(|cursor| {
+        keyset
+            && !request.last_page
+            && cursor.relation == relation
+            && cursor.sort == request.sort
+            && cursor.columns
+                == cursor_columns
+                    .iter()
+                    .map(|column| column.name.clone())
+                    .collect::<Vec<_>>()
+            && cursor.values.len() == cursor_columns.len()
+    });
+    let cursor_selection = if keyset {
+        cursor_columns
+            .iter()
+            .map(|column| quote_identifier(&column.name).map(|name| format!(", t.{name}::text")))
+            .collect::<Result<String, _>>()?
+    } else {
+        String::new()
+    };
+    let predicate = if cursor.is_some() {
+        cursor_predicate(
+            &cursor_columns,
+            request.sort.as_ref().is_some_and(|sort| sort.descending),
+        )?
+    } else {
+        String::new()
     };
     let sql = format!(
-        "SELECT {selection}{edit_selection} FROM {qualified} AS t \
-         WHERE pg_catalog.to_regclass($1)::oid::bigint = $2{order} LIMIT $3 OFFSET $4"
+        "SELECT {selection}{edit_selection}{cursor_selection} FROM {qualified} AS t \
+         WHERE pg_catalog.to_regclass($1)::oid::bigint = $2{predicate}{order} LIMIT $3 OFFSET $4"
     );
-    let result = sqlx::query(AssertSqlSafe(sql))
+    let mut query = sqlx::query(AssertSqlSafe(sql))
         .bind(&qualified)
         .bind(relation)
-        .bind(MAX_PREVIEW_ROWS + 1)
-        .bind(offset)
+        .bind(if reverse_last {
+            last_page_rows.unwrap_or(0)
+        } else {
+            MAX_PREVIEW_ROWS + 1
+        })
+        .bind(if cursor.is_some() || reverse_last {
+            0
+        } else {
+            offset
+        });
+    if let Some(cursor) = cursor {
+        for value in &cursor.values {
+            query = query.bind(value);
+        }
+    }
+    let mut result = query
         .fetch_all(&mut *transaction)
         .await
         .map_err(|error| format!("Failed to load rows for {context}: {error}"))?;
+    if reverse_last {
+        result.reverse();
+    }
 
     // A schema rename can change name resolution without taking the table lock.
     // Do not return an empty preview as though it belonged to the old table.
@@ -227,13 +309,32 @@ async fn load_preview(
         return Err(format!("Table {context} changed while loading its preview"));
     }
 
+    let edit_field_count = edit_metadata
+        .as_ref()
+        .map_or(0, |(cols, keys)| 3 + cols.len() + keys.len());
+    let cursor_start = columns.len().max(1) + edit_field_count;
+    let next_cursor = if keyset && !result.is_empty() {
+        let last_displayed = (result.len().min(MAX_PREVIEW_ROWS as usize)) - 1;
+        let values = (0..cursor_columns.len())
+            .map(|ix| result[last_displayed].try_get::<String, _>(cursor_start + ix))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Failed to read pagination key for {context}: {error}"))?;
+        Some(PreviewCursor {
+            relation,
+            columns: cursor_columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect(),
+            values,
+            sort: request.sort.clone(),
+        })
+    } else {
+        None
+    };
     let mut rows = Vec::with_capacity(result.len());
     let mut edit_rows = Vec::with_capacity(result.len());
     for (row_index, row) in result.into_iter().enumerate() {
-        let expected = columns.len().max(1)
-            + edit_metadata
-                .as_ref()
-                .map_or(0, |(cols, keys)| 3 + cols.len() + keys.len());
+        let expected = cursor_start + if keyset { cursor_columns.len() } else { 0 };
         if row.len() != expected {
             return Err(format!(
                 "Preview row {} for {context} has {} fields; expected {expected}",
@@ -300,7 +401,14 @@ async fn load_preview(
         keys,
         rows: edit_rows,
     });
-    Ok((TablePreview { columns, rows }, edit, offset as u64))
+    Ok(PostgresPreviewPage {
+        preview: TablePreview { columns, rows },
+        snapshot: edit,
+        offset: offset as u64,
+        next_cursor,
+        stable_order: !cursor_columns.is_empty()
+            || request.sort.is_some() && matches!(relation_kind.as_str(), "r" | "p"),
+    })
 }
 
 fn last_page_offset(count: i64) -> i64 {
@@ -356,9 +464,109 @@ pub(super) fn quote_identifier(identifier: &str) -> Result<String, String> {
     Ok(format!("\"{}\"", identifier.replace('"', "\"\"")))
 }
 
+async fn load_preview_metadata(
+    transaction: &mut Transaction<'_, Postgres>,
+    relation: i64,
+    schema: &str,
+    table: &str,
+) -> Result<PreviewMetadata, String> {
+    // Fetch related catalog facts together to avoid a round trip per fact over
+    // remote connections. The relation is checked after the access-share lock.
+    let encoded: String = sqlx::query_scalar(
+        r#"SELECT pg_catalog.json_build_object(
+            'matches_relation', EXISTS (
+                SELECT 1 FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                WHERE c.oid::bigint = $1 AND n.nspname::text = $2
+                  AND c.relname::text = $3 AND c.relkind IN ('r', 'p', 'f')
+            ),
+            'columns', COALESCE((
+                SELECT pg_catalog.json_agg(pg_catalog.json_build_array(
+                    a.attname::text, n.nspname::text, t.typname::text,
+                    a.attgenerated = '' AND a.attidentity = '',
+                    EXISTS (SELECT 1 FROM pg_catalog.pg_index pk
+                            WHERE pk.indrelid = a.attrelid AND pk.indisprimary
+                              AND pk.indisvalid AND a.attnum = ANY(pk.indkey))
+                ) ORDER BY a.attnum)
+                FROM pg_catalog.pg_attribute a
+                JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+                JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+                WHERE a.attrelid::bigint = $1 AND a.attnum > 0 AND NOT a.attisdropped
+            ), '[]'::json),
+            'cursor_columns', COALESCE((
+                SELECT pg_catalog.json_agg(pg_catalog.json_build_array(
+                    a.attname::text, n.nspname::text, t.typname::text
+                ) ORDER BY k.ordinality)
+                FROM pg_catalog.pg_index i
+                JOIN pg_catalog.pg_class ix ON ix.oid = i.indexrelid
+                JOIN pg_catalog.pg_am am ON am.oid = ix.relam
+                CROSS JOIN LATERAL unnest(i.indkey::smallint[]) WITH ORDINALITY AS k(attnum, ordinality)
+                JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+                JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+                JOIN pg_catalog.pg_opclass opc ON opc.oid = i.indclass[(k.ordinality - 1)::int]
+                WHERE i.indrelid::bigint = $1 AND i.indisunique AND i.indisvalid AND i.indisready
+                  AND i.indpred IS NULL AND i.indexprs IS NULL AND i.indnkeyatts = i.indnatts AND am.amname = 'btree'
+                GROUP BY i.indexrelid, i.indisprimary, i.indnatts
+                HAVING count(*) = i.indnatts AND bool_and(a.attnotnull) AND bool_and(opc.opcdefault)
+                  AND bool_and(i.indcollation[(k.ordinality - 1)::int] = a.attcollation)
+                  AND bool_and((i.indoption[(k.ordinality - 1)::int] & 1) = (i.indoption[0] & 1))
+                ORDER BY i.indisprimary DESC, i.indnatts ASC, i.indexrelid LIMIT 1
+            ), '[]'::json),
+            'postgis_schema', (
+                SELECT n.nspname::text FROM pg_catalog.pg_extension e
+                JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
+                WHERE e.extname = 'postgis'
+            )
+        )::text"#,
+    )
+    .bind(relation)
+    .bind(schema)
+    .bind(table)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(|error| format!("Failed to load table metadata: {error}"))?;
+    serde_json::from_str(&encoded)
+        .map_err(|error| format!("Failed to decode table metadata: {error}"))
+}
+
+fn supports_keyset(keys: &[CursorColumn], request: &PreviewRequest) -> bool {
+    !keys.is_empty()
+        && request
+            .sort
+            .as_ref()
+            .is_none_or(|sort| sort.column == keys[0].name)
+}
+
+fn cursor_predicate(keys: &[CursorColumn], descending: bool) -> Result<String, String> {
+    let columns = keys
+        .iter()
+        .map(|key| quote_identifier(&key.name).map(|name| format!("t.{name}")))
+        .collect::<Result<Vec<_>, _>>()?
+        .join(", ");
+    let parameters = keys
+        .iter()
+        .enumerate()
+        .map(|(index, key)| {
+            Ok(format!(
+                "${}::text::{}.{}",
+                index + 5,
+                quote_identifier(&key.type_schema)?,
+                quote_identifier(&key.type_name)?
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()?
+        .join(", ");
+    Ok(format!(
+        " AND ROW({columns}) {} ROW({parameters})",
+        if descending { "<" } else { ">" }
+    ))
+}
+
 fn preview_order(
     columns: &[String],
     relation_kind: &str,
+    keys: &[CursorColumn],
     request: &PreviewRequest,
 ) -> Result<String, String> {
     let mut order = match &request.sort {
@@ -370,8 +578,26 @@ fn preview_order(
         Some(_) => return Err("The sorted column no longer exists.".into()),
         None => String::new(),
     };
-    // Physical row identity breaks ties for local tables, including partitions.
-    if matches!(relation_kind, "r" | "p") {
+    let descending = request.sort.as_ref().is_some_and(|sort| sort.descending);
+    for key in keys {
+        if request
+            .sort
+            .as_ref()
+            .is_some_and(|sort| sort.column == key.name)
+        {
+            continue;
+        }
+        if !order.is_empty() {
+            order.push_str(", ");
+        }
+        order.push_str(&format!(
+            "t.{} {}",
+            quote_identifier(&key.name)?,
+            if descending { "DESC" } else { "ASC" }
+        ));
+    }
+    // Explicit sorts without a unique key still require a stable tie breaker.
+    if keys.is_empty() && request.sort.is_some() && matches!(relation_kind, "r" | "p") {
         if !order.is_empty() {
             order.push_str(", ");
         }
@@ -409,18 +635,205 @@ mod tests {
             }),
             offset: 500,
             last_page: false,
+            cursor: None,
         };
         assert_eq!(
-            preview_order(&columns, "r", &request).unwrap(),
+            preview_order(&columns, "r", &[], &request).unwrap(),
             " ORDER BY t.\"a\"\"b\" ASC, t.tableoid, t.ctid"
         );
         request.sort.as_mut().unwrap().descending = true;
         assert_eq!(
-            preview_order(&columns, "p", &request).unwrap(),
+            preview_order(&columns, "p", &[], &request).unwrap(),
             " ORDER BY t.\"a\"\"b\" DESC, t.tableoid, t.ctid"
         );
         request.sort.as_mut().unwrap().column = "missing".into();
-        assert!(preview_order(&columns, "r", &request).is_err());
+        assert!(preview_order(&columns, "r", &[], &request).is_err());
+    }
+
+    #[test]
+    fn indexed_order_and_cursor_are_typed_and_quoted() {
+        use crate::database::table::PreviewSort;
+        let keys = vec![
+            CursorColumn {
+                name: "event time".into(),
+                type_schema: "pg_catalog".into(),
+                type_name: "timestamptz".into(),
+            },
+            CursorColumn {
+                name: "i\"d".into(),
+                type_schema: "pg_catalog".into(),
+                type_name: "int8".into(),
+            },
+        ];
+        let columns = vec!["event time".into(), "i\"d".into(), "other".into()];
+        let mut request = PreviewRequest::default();
+        assert_eq!(
+            preview_order(&columns, "r", &keys, &request).unwrap(),
+            " ORDER BY t.\"event time\" ASC, t.\"i\"\"d\" ASC"
+        );
+        assert_eq!(
+            cursor_predicate(&keys, false).unwrap(),
+            " AND ROW(t.\"event time\", t.\"i\"\"d\") > ROW($5::text::\"pg_catalog\".\"timestamptz\", $6::text::\"pg_catalog\".\"int8\")"
+        );
+        assert!(supports_keyset(&keys, &request));
+        request.sort = Some(PreviewSort {
+            column: "event time".into(),
+            descending: true,
+        });
+        assert!(supports_keyset(&keys, &request));
+        assert!(
+            preview_order(&columns, "r", &keys, &request)
+                .unwrap()
+                .ends_with("t.\"event time\" DESC, t.\"i\"\"d\" DESC")
+        );
+        assert!(cursor_predicate(&keys, true).unwrap().contains(") < ROW("));
+        request.sort.as_mut().unwrap().column = "other".into();
+        assert!(!supports_keyset(&keys, &request));
+        assert_eq!(
+            preview_order(&columns, "r", &[], &PreviewRequest::default()).unwrap(),
+            ""
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL instance"]
+    async fn paginates_real_composite_keys_and_preserves_edit_snapshots() {
+        use crate::database::table::PreviewSort;
+        use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+        let socket = std::env::var("DBVIEWER_TEST_SOCKET").expect("disposable socket directory");
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(
+                PgConnectOptions::new()
+                    .socket(socket)
+                    .username("postgres")
+                    .database("postgres"),
+            )
+            .await
+            .unwrap();
+        let schema = format!("dbviewer_paging_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(AssertSqlSafe(format!("CREATE TABLE {schema}.items (bucket int NOT NULL, id int NOT NULL, value text, PRIMARY KEY (bucket, id))"))).execute(&pool).await.unwrap();
+        sqlx::query(AssertSqlSafe(format!("INSERT INTO {schema}.items SELECT (g-1)/250, g, 'row-' || g FROM generate_series(1, 1002) g"))).execute(&pool).await.unwrap();
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE TABLE {schema}.no_key (id int)"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let first = load_editable_preview(&pool, &schema, "items", true, PreviewRequest::default())
+            .await
+            .unwrap();
+        assert!(first.stable_order);
+        assert_eq!(first.preview.rows.len(), 501);
+        assert_eq!(first.preview.rows[0][1].as_deref(), Some("1"));
+        assert_eq!(first.snapshot.as_ref().unwrap().rows.len(), 501);
+        let cursor = first.next_cursor.unwrap();
+        let second = load_editable_preview(
+            &pool,
+            &schema,
+            "items",
+            true,
+            PreviewRequest {
+                offset: 500,
+                cursor: Some(cursor),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.preview.rows[0][1].as_deref(), Some("501"));
+        assert_eq!(
+            second.snapshot.as_ref().unwrap().rows[0].originals[1].as_deref(),
+            Some("501")
+        );
+        let third = load_editable_preview(
+            &pool,
+            &schema,
+            "items",
+            true,
+            PreviewRequest {
+                offset: 1000,
+                cursor: second.next_cursor,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(third.preview.rows.len(), 2);
+        assert_eq!(third.preview.rows[0][1].as_deref(), Some("1001"));
+        let descending = PreviewRequest {
+            sort: Some(PreviewSort {
+                column: "bucket".into(),
+                descending: true,
+            }),
+            ..Default::default()
+        };
+        let first_desc = load_editable_preview(&pool, &schema, "items", false, descending.clone())
+            .await
+            .unwrap();
+        assert_eq!(first_desc.preview.rows[0][1].as_deref(), Some("1002"));
+        let second_desc = load_editable_preview(
+            &pool,
+            &schema,
+            "items",
+            false,
+            PreviewRequest {
+                offset: 500,
+                cursor: first_desc.next_cursor,
+                ..descending
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(second_desc.preview.rows[0][1].as_deref(), Some("502"));
+        let last = load_editable_preview(
+            &pool,
+            &schema,
+            "items",
+            false,
+            PreviewRequest {
+                last_page: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(last.offset, 1000);
+        assert_eq!(last.preview.rows.len(), 2);
+        assert_eq!(last.preview.rows[0][1].as_deref(), Some("1001"));
+        assert_eq!(last.preview.rows[1][1].as_deref(), Some("1002"));
+        let last_desc = load_editable_preview(
+            &pool,
+            &schema,
+            "items",
+            false,
+            PreviewRequest {
+                sort: Some(PreviewSort {
+                    column: "bucket".into(),
+                    descending: true,
+                }),
+                last_page: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(last_desc.preview.rows[0][1].as_deref(), Some("2"));
+        assert_eq!(last_desc.preview.rows[1][1].as_deref(), Some("1"));
+        let no_key =
+            load_editable_preview(&pool, &schema, "no_key", false, PreviewRequest::default())
+                .await
+                .unwrap();
+        assert!(!no_key.stable_order);
+        assert!(no_key.next_cursor.is_none());
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 
     #[test]

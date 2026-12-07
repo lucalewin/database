@@ -71,6 +71,7 @@ impl ViewerWorkspace {
                 SessionEvent::LoadFailed(error) => window.push_notification(
                     Notification::error(error.clone())
                         .title("Could not connect or load metadata")
+                        .autohide(false)
                         .id::<ConnectionLoadNotification>(),
                     cx,
                 ),
@@ -80,12 +81,14 @@ impl ViewerWorkspace {
                 SessionEvent::ConfigurationFailed(error) => window.push_notification(
                     Notification::error(error.clone())
                         .title("Could not load connections")
+                        .autohide(false)
                         .id::<ConnectionConfigNotification>(),
                     cx,
                 ),
                 SessionEvent::RememberFailed(error) => window.push_notification(
                     Notification::warning(error.clone())
                         .title("Connection not remembered")
+                        .autohide(false)
                         .id::<ConnectionRememberNotification>(),
                     cx,
                 ),
@@ -161,6 +164,7 @@ impl Render for ViewerWorkspace {
     ) -> impl gpui_kit::prelude::IntoElement {
         let explorer = self.session.read(cx);
         let metadata_loading = explorer.loading();
+        let latest_request = explorer.latest_request();
         let connection_tier = explorer.active_connection_tier();
         let table_loading = self.workspace.read(cx).loading_table(cx);
         let center_empty = self.workspace.read(cx).is_center_empty(cx);
@@ -237,6 +241,7 @@ impl Render for ViewerWorkspace {
                 table_loading,
                 connection_tier,
                 self.connection_monitor.read(cx).quality(),
+                latest_request,
             ))
     }
 }

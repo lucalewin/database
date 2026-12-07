@@ -1,4 +1,4 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
@@ -22,7 +22,7 @@ use gpui_kit::{
 use tokio::runtime::Handle;
 
 use crate::database::query::QueryOutput;
-use crate::session::{ConnectionTier, Session};
+use crate::session::{ConnectionTier, RequestKind, Session};
 use crate::ui::workspace::table::{columns_for_preview, table_height, workspace_data_table};
 
 use crate::ui::workspace::table::WorkspaceTableDelegate;
@@ -155,14 +155,19 @@ impl SqlScratchpad {
         self.result_error = None;
         self.table = None;
         cx.notify();
-        let task = self
-            .runtime
-            .spawn(async move { connection.execute_sql(schema, sql).await });
+        let started = Instant::now();
+        let task = self.runtime.spawn(async move {
+            let result = connection.execute_sql(schema, sql).await;
+            (result, Instant::now())
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let result = task
-                .await
-                .unwrap_or_else(|error| Err(format!("Query task failed: {error}")));
+            let (result, finished) = task.await.unwrap_or_else(|error| {
+                (Err(format!("Query task failed: {error}")), Instant::now())
+            });
             let _ = this.update_in(cx, |this, window, cx| {
+                this.explorer.update(cx, |session, cx| {
+                    session.record_request(RequestKind::Sql, started, finished, cx)
+                });
                 this.running = false;
                 match result {
                     Ok(result) => {

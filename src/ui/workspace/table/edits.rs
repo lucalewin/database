@@ -1,7 +1,9 @@
 use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::{App, Context, Focusable as _, Window};
+use std::time::Instant;
 
 use crate::database::table::ApplyError;
+use crate::session::RequestKind;
 use crate::ui::workspace::table::TableTab;
 
 #[derive(Default)]
@@ -203,18 +205,21 @@ impl TableTab {
             target.schema,
             target.name
         );
+        let started = Instant::now();
         let task = self.runtime.spawn(async move {
-            connection
+            let result = connection
                 .apply_table_edits(&target.schema, &target.name, &snapshot, &edits)
-                .await
+                .await;
+            (result, Instant::now())
         });
         cx.spawn_in(window, async move |this, cx| {
-            let result = task.await.unwrap_or_else(|error| {
-                Err(ApplyError::CommitUnknown(format!(
+            let (result, finished) = task.await.unwrap_or_else(|error| {
+                (Err(ApplyError::CommitUnknown(format!(
                     "Apply task failed: {error}. Reload the table before retrying."
-                )))
+                ))), Instant::now())
             });
             let _ = this.update_in(cx, |this, window, cx| {
+                this.session.update(cx, |session, cx| session.record_request(RequestKind::Apply, started, finished, cx));
                 this.edits.applying = false;
                 match result {
                     Ok(()) => {

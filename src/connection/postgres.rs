@@ -723,15 +723,96 @@ pub(crate) async fn connect_direct(
         .acquire_timeout(Duration::from_secs(10))
         .connect_with(options)
         .await
-        .map_err(|e| {
-            dbg!(e);
-            format!("Failed to connect to {}", connection.name)
+        .map_err(|error| {
+            format!(
+                "Could not connect to {}. {}",
+                connection.name,
+                connection_error_message(&error, connection.tier)
+            )
         })
+}
+
+fn connection_error_message(error: &sqlx::Error, tier: ConnectionTier) -> &'static str {
+    match error {
+        sqlx::Error::Tls(source) if source.to_string() == "server does not support TLS" => {
+            if tier == ConnectionTier::Local {
+                "The server does not support TLS. Enable TLS on the server, or disable TLS in this Local connection's settings if the connection is trusted."
+            } else {
+                "The server does not support TLS. Enable TLS on the server for this connection."
+            }
+        }
+        sqlx::Error::Tls(_) => {
+            "TLS negotiation or certificate verification failed. Check the server certificate, trusted CA, and hostname."
+        }
+        sqlx::Error::Database(error) => postgres_connection_error(error.code().as_deref()),
+        sqlx::Error::Io(error) => match error.kind() {
+            std::io::ErrorKind::ConnectionRefused => {
+                "The server refused the connection. Check the host, port, PostgreSQL service, and SSH tunnel."
+            }
+            std::io::ErrorKind::TimedOut => {
+                "The connection timed out. Check the host, port, firewall, and SSH tunnel."
+            }
+            std::io::ErrorKind::NotFound => {
+                "The server address could not be resolved. Check the host name and DNS."
+            }
+            std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::UnexpectedEof => {
+                "The connection closed unexpectedly. Check the server and SSH tunnel."
+            }
+            _ => {
+                "A network error occurred. Check the host, port, PostgreSQL service, and SSH tunnel."
+            }
+        },
+        sqlx::Error::PoolTimedOut => {
+            "The connection timed out. Check that the host and port are reachable and PostgreSQL is accepting connections."
+        }
+        sqlx::Error::Protocol(_) => {
+            "The server returned an unexpected response. Check that this port points to PostgreSQL and that authentication is supported."
+        }
+        _ => "Check the connection settings and PostgreSQL server logs.",
+    }
+}
+
+fn postgres_connection_error(code: Option<&str>) -> &'static str {
+    match code {
+        Some("28P01") => "PostgreSQL rejected the password. Check the username and saved password.",
+        Some("28000") => {
+            "PostgreSQL rejected authentication. Check the username and the server's authentication rules."
+        }
+        Some("3D000") => {
+            "The database does not exist. Check the database name in the connection URL."
+        }
+        Some("42501") => "PostgreSQL denied access. Check the user's connection privileges.",
+        Some("53300") => {
+            "PostgreSQL has reached its connection limit. Try again when a connection is available."
+        }
+        Some("57P03") => "PostgreSQL is not ready to accept connections. Try again shortly.",
+        _ => {
+            "PostgreSQL rejected the connection. Check the database, user, authentication settings, and server logs."
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_errors_explain_common_failures_without_exposing_raw_messages() {
+        let no_tls = sqlx::Error::Tls("server does not support TLS".into());
+        let local = connection_error_message(&no_tls, ConnectionTier::Local);
+        assert!(local.contains("does not support TLS"));
+        assert!(local.contains("disable TLS"));
+        let remote = connection_error_message(&no_tls, ConnectionTier::Production);
+        assert!(!remote.contains("disable TLS"));
+        let refused = sqlx::Error::Io(std::io::ErrorKind::ConnectionRefused.into());
+        assert!(connection_error_message(&refused, ConnectionTier::Local).contains("SSH tunnel"));
+        let unknown = sqlx::Error::Protocol("password=secret".into());
+        assert!(!connection_error_message(&unknown, ConnectionTier::Local).contains("secret"));
+        assert!(postgres_connection_error(Some("28P01")).contains("password"));
+        assert!(postgres_connection_error(Some("3D000")).contains("does not exist"));
+    }
 
     #[test]
     fn prepared_profile_rejects_invalid_input_without_exposing_passwords() {

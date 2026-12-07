@@ -9,13 +9,28 @@ pub(crate) struct TablePreview {
     pub(crate) rows: Vec<Vec<Option<String>>>,
 }
 
-pub(crate) type PreviewPage = (TablePreview, Option<EditSnapshot>, u64);
+pub(crate) struct PreviewPage {
+    pub(crate) preview: TablePreview,
+    pub(crate) snapshot: Option<EditSnapshot>,
+    pub(crate) offset: u64,
+    pub(crate) next_cursor: Option<PreviewCursor>,
+    pub(crate) stable_order: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PreviewCursor {
+    pub(crate) relation: i64,
+    pub(crate) columns: Vec<String>,
+    pub(crate) values: Vec<String>,
+    pub(crate) sort: Option<PreviewSort>,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PreviewRequest {
     pub(crate) sort: Option<PreviewSort>,
     pub(crate) offset: u64,
     pub(crate) last_page: bool,
+    pub(crate) cursor: Option<PreviewCursor>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

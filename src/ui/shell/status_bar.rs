@@ -1,5 +1,6 @@
-use crate::session::ConnectionTier;
+use crate::session::{ConnectionTier, RequestTiming};
 use crate::ui::connections::quality::ConnectionQuality;
+use std::time::Duration;
 
 use gpui_kit::{
     InteractiveElement as _, IntoElement, ParentElement as _, Role,
@@ -14,6 +15,7 @@ pub fn status_bar(
     table_loading: Option<String>,
     connection_tier: Option<ConnectionTier>,
     quality: ConnectionQuality,
+    latest_request: Option<RequestTiming>,
 ) -> impl IntoElement {
     let message = loading_message(metadata_loading, table_loading.as_deref());
     StatusBar::new()
@@ -27,6 +29,20 @@ pub fn status_bar(
                 .aria_label(quality.label())
                 .child(quality.label()),
         )
+        .when_some(latest_request, |bar, timing| {
+            let label = format!(
+                "{} · {}",
+                timing.kind.label(),
+                format_duration(timing.elapsed)
+            );
+            bar.right(
+                div()
+                    .id("request-duration")
+                    .role(Role::Status)
+                    .aria_label(format!("Latest request: {label}"))
+                    .child(label),
+            )
+        })
         .when_some(message, |bar, message| {
             bar.right(
                 div()
@@ -41,6 +57,16 @@ pub fn status_bar(
                     .child(div().truncate().child(message)),
             )
         })
+}
+
+fn format_duration(duration: Duration) -> String {
+    if duration < Duration::from_millis(1) {
+        "<1 ms".into()
+    } else if duration < Duration::from_secs(1) {
+        format!("{} ms", duration.as_millis())
+    } else {
+        format!("{:.2} s", duration.as_secs_f64())
+    }
 }
 
 fn tier_badge(tier: ConnectionTier) -> Tag {
@@ -65,7 +91,15 @@ fn loading_message(metadata_loading: bool, table_loading: Option<&str>) -> Optio
 
 #[cfg(test)]
 mod tests {
-    use crate::ui::shell::status_bar::loading_message;
+    use crate::ui::shell::status_bar::{format_duration, loading_message};
+    use std::time::Duration;
+
+    #[test]
+    fn formats_request_durations() {
+        assert_eq!(format_duration(Duration::from_micros(450)), "<1 ms");
+        assert_eq!(format_duration(Duration::from_millis(23)), "23 ms");
+        assert_eq!(format_duration(Duration::from_millis(1234)), "1.23 s");
+    }
 
     #[test]
     fn shows_all_active_loads_and_clears_when_idle() {

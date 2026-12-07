@@ -270,8 +270,7 @@ impl Render for ExplorerPanel {
         let state = self.state.read(cx);
         let loading = state.loading();
         let profiles_loading = state.profiles_loading();
-        let error = state.error().map(str::to_owned);
-        let has_error = error.is_some();
+        let has_error = state.error().is_some();
         let has_schema = !state.schema().is_empty();
         let has_connection = state.active_connection_id().is_some();
         let owner = cx.entity().downgrade();
@@ -290,9 +289,6 @@ impl Render for ExplorerPanel {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .when_some(error, |this, error| {
-                        this.child(div().text_sm().text_color(cx.theme().danger).child(error))
-                    })
                     .when(profiles_loading, |this| {
                         this.child(
                             div()
@@ -304,21 +300,20 @@ impl Render for ExplorerPanel {
                                 .child("Loading connections…"),
                         )
                     })
-                    .when(
-                        !profiles_loading && !loading && !has_schema && !has_error,
-                        |this| {
-                            this.child(
-                                div()
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(if has_connection {
-                                        "Select an accessible schema to browse tables"
-                                    } else {
-                                        "Add or select a connection to browse tables"
-                                    }),
-                            )
-                        },
-                    ),
+                    .when(!profiles_loading && !loading && !has_schema, |this| {
+                        this.child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(if has_error && !has_connection {
+                                    "Select a connection to retry"
+                                } else if has_connection {
+                                    "Select an accessible schema to browse tables"
+                                } else {
+                                    "Add or select a connection to browse tables"
+                                }),
+                        )
+                    }),
             )
             .child(
                 div()

@@ -4,9 +4,11 @@ use gpui_kit::component::{
     table::{TableEvent, TableSelection, TableState},
 };
 use gpui_kit::{AppContext as _, Context, Window};
+use std::time::Instant;
 use tokio::task::AbortHandle;
 
 use crate::database::table::{PreviewRequest, PreviewSort};
+use crate::session::RequestKind;
 use crate::ui::explorer::DatabaseTarget;
 use crate::ui::workspace::TableTarget;
 use crate::ui::workspace::table::{
@@ -71,6 +73,7 @@ impl TableTab {
             sort: Some(PreviewSort { column, descending }),
             offset: 0,
             last_page: false,
+            cursor: None,
         };
         let target = self.tab_target.clone();
         self.load_table(
@@ -93,6 +96,7 @@ impl TableTab {
         } else {
             request.offset.saturating_sub(500)
         };
+        request.cursor = self.page_cursors.get(&request.offset).cloned();
         let target = self.tab_target.clone();
         self.load_table(
             target.database,
@@ -111,6 +115,7 @@ impl TableTab {
         let mut request = self.request.clone();
         request.offset = 0;
         request.last_page = last;
+        request.cursor = None;
         let target = self.tab_target.clone();
         self.load_table(
             target.database,
@@ -127,7 +132,7 @@ impl TableTab {
         database: DatabaseTarget,
         schema: String,
         name: String,
-        request: PreviewRequest,
+        mut request: PreviewRequest,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -161,19 +166,28 @@ impl TableTab {
         };
 
         let connection_id = connection.id();
+        if self
+            .preview_connection_id
+            .is_some_and(|id| id != connection_id)
+        {
+            self.page_cursors.clear();
+            request.cursor = None;
+        }
         self.preview_load.target = Some(target.clone());
         cx.notify();
         let query_request = request.clone();
+        let started = Instant::now();
         let task = self.runtime.spawn(async move {
-            connection
+            let result = connection
                 .preview_table_with_request(&target.schema, &target.name, query_request)
-                .await
+                .await;
+            (result, Instant::now())
         });
         self.preview_load.pending = Some(task.abort_handle());
         cx.spawn_in(window, async move |this, cx| {
-            let result = task
+            let (result, finished) = task
                 .await
-                .unwrap_or_else(|error| Err(format!("Table preview task failed: {error}")));
+                .unwrap_or_else(|error| (Err(format!("Table preview task failed: {error}")), Instant::now()));
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.preview_load.revision != revision {
                     return;
@@ -193,10 +207,20 @@ impl TableTab {
                     cx.notify();
                     return;
                 }
+                this.session.update(cx, |session, cx| session.record_request(RequestKind::Table, started, finished, cx));
                 this.preview_load.pending = None;
                 let target = this.preview_load.target.take();
                 match result {
-                    Ok((mut preview, mut edit_snapshot, offset)) => {
+                    Ok(page) => {
+                        if this.request.sort != request.sort { this.page_cursors.clear(); }
+                        let mut preview = page.preview;
+                        let mut edit_snapshot = page.snapshot;
+                        let offset = page.offset;
+                        this.page_cursors.retain(|page_offset, _| *page_offset <= offset);
+                        if let Some(cursor) = page.next_cursor {
+                            this.page_cursors.insert(offset.saturating_add(500), cursor);
+                        }
+                        this.stable_order = page.stable_order;
                         this.request = request;
                         this.request.offset = offset;
                         this.request.last_page = false;

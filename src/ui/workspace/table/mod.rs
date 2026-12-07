@@ -19,8 +19,9 @@ use gpui_kit::{
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
-use crate::database::table::PreviewRequest;
+use crate::database::table::{PreviewCursor, PreviewRequest};
 use crate::session::Session;
+use std::collections::BTreeMap;
 
 use crate::ui::workspace::{CopySelection, EditCell, TableTarget};
 
@@ -50,6 +51,8 @@ pub(crate) struct TableTab {
     target: Option<TableTarget>,
     preview_load: PreviewLoad,
     request: PreviewRequest,
+    page_cursors: BTreeMap<u64, PreviewCursor>,
+    stable_order: bool,
     row_count: usize,
     has_more: bool,
     column_count: usize,
@@ -110,6 +113,8 @@ impl TableTab {
             target: None,
             preview_load: PreviewLoad::default(),
             request: PreviewRequest::default(),
+            page_cursors: BTreeMap::new(),
+            stable_order: true,
             row_count: 0,
             has_more: false,
             column_count: 0,
@@ -521,6 +526,18 @@ impl Render for TableTab {
                     })
                     .when(self.edits.applying, |this| this.child("Applying…")),
             )
+            .when(!self.stable_order && self.table.is_some(), |this| {
+                this.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(
+                            "No unique index for pagination; row order may change between pages.",
+                        ),
+                )
+            })
             .when(!changes.is_empty(), |this| {
                 this.child(
                     div()

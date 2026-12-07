@@ -110,7 +110,7 @@ impl ManagedConnection {
     ) -> Result<(TablePreview, Option<EditSnapshot>), String> {
         self.preview_table_with_request(schema, table, PreviewRequest::default())
             .await
-            .map(|(preview, snapshot, _)| (preview, snapshot))
+            .map(|page| (page.preview, page.snapshot))
     }
 
     pub(crate) async fn preview_table_with_request(
@@ -120,18 +120,18 @@ impl ManagedConnection {
         request: PreviewRequest,
     ) -> Result<PreviewPage, String> {
         let allow_editing = self.tier.allows_execution();
-        let (preview, mut snapshot, offset) = self
+        let mut page = self
             .session
             .preview_table(schema, table, allow_editing, request)
             .await?;
         if allow_editing {
-            if let Some(snapshot) = &mut snapshot {
+            if let Some(snapshot) = &mut page.snapshot {
                 snapshot.bind(self.id, schema, table);
             }
         } else {
-            snapshot = None;
+            page.snapshot = None;
         }
-        Ok((preview, snapshot, offset))
+        Ok(page)
     }
 
     pub(crate) async fn apply_table_edits(
@@ -320,7 +320,13 @@ mod tests {
                     "fake token",
                 );
                 // Return a token even when editing is disallowed to test the manager's guard.
-                Ok((preview, Some(snapshot), 0))
+                Ok(PreviewPage {
+                    preview,
+                    snapshot: Some(snapshot),
+                    offset: 0,
+                    next_cursor: None,
+                    stable_order: false,
+                })
             })
         }
         fn apply_table_edits<'a>(

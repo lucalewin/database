@@ -217,7 +217,7 @@ mod tests {
             let snapshot = snapshot.unwrap();
             let native = snapshot.token::<EditSnapshot>().unwrap();
             assert_eq!(native.keys, ["id"]);
-            assert!(!snapshot.columns[0].editable);
+            assert!(snapshot.columns[0].editable);
             assert!(!snapshot.columns[3].editable);
             let first = native
                 .rows
