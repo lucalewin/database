@@ -9,6 +9,10 @@ pub(crate) struct TablePreview {
     pub(crate) rows: Vec<Vec<Option<String>>>,
 }
 
+/// Maximum displayed rows per table preview page. Drivers may fetch one extra
+/// row so the workspace can determine whether a following page exists.
+pub(crate) const PREVIEW_PAGE_SIZE: usize = 500;
+
 pub(crate) struct PreviewPage {
     pub(crate) preview: TablePreview,
     pub(crate) snapshot: Option<EditSnapshot>,
@@ -17,15 +21,42 @@ pub(crate) struct PreviewPage {
     pub(crate) stable_order: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// An opaque backend-owned continuation, valid only for the originating
+/// connection, table, ordering and metadata revision.
+#[derive(Clone)]
 pub(crate) struct PreviewCursor {
-    pub(crate) relation: i64,
-    pub(crate) columns: Vec<String>,
-    pub(crate) values: Vec<String>,
-    pub(crate) sort: Option<PreviewSort>,
+    token: Arc<dyn Any + Send + Sync>,
+    scope: Option<TableScope>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+impl PreviewCursor {
+    pub(crate) fn new(token: impl Any + Send + Sync) -> Self {
+        Self {
+            token: Arc::new(token),
+            scope: None,
+        }
+    }
+
+    pub(crate) fn token<T: Any>(&self) -> Option<&T> {
+        self.token.downcast_ref()
+    }
+
+    pub(crate) fn bind(&mut self, connection_id: Uuid, schema: &str, table: &str) {
+        self.scope = Some(TableScope {
+            connection_id,
+            schema: schema.to_owned(),
+            table: table.to_owned(),
+        });
+    }
+
+    pub(crate) fn matches_scope(&self, connection_id: Uuid, schema: &str, table: &str) -> bool {
+        self.scope.as_ref().is_some_and(|scope| {
+            scope.connection_id == connection_id && scope.schema == schema && scope.table == table
+        })
+    }
+}
+
+#[derive(Clone, Default)]
 pub(crate) struct PreviewRequest {
     pub(crate) sort: Option<PreviewSort>,
     pub(crate) offset: u64,
@@ -56,11 +87,11 @@ pub(crate) struct EditSnapshot {
     pub(crate) columns: Arc<[EditColumn]>,
     pub(crate) rows: Arc<[EditRow]>,
     token: Arc<dyn Any + Send + Sync>,
-    scope: Option<EditScope>,
+    scope: Option<TableScope>,
 }
 
 #[derive(Clone)]
-struct EditScope {
+struct TableScope {
     connection_id: Uuid,
     schema: String,
     table: String,
@@ -85,7 +116,7 @@ impl EditSnapshot {
     }
 
     pub(crate) fn bind(&mut self, connection_id: Uuid, schema: &str, table: &str) {
-        self.scope = Some(EditScope {
+        self.scope = Some(TableScope {
             connection_id,
             schema: schema.to_owned(),
             table: table.to_owned(),

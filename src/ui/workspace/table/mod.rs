@@ -19,7 +19,7 @@ use gpui_kit::{
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
-use crate::database::table::{PreviewCursor, PreviewRequest};
+use crate::database::table::{PREVIEW_PAGE_SIZE, PreviewCursor, PreviewRequest};
 use crate::session::Session;
 use std::collections::BTreeMap;
 
@@ -413,7 +413,10 @@ impl Render for TableTab {
                                 div()
                                     .text_sm()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(format!("Page {}", self.request.offset / 500 + 1)),
+                                    .child(format!(
+                                        "Page {}",
+                                        self.request.offset / PREVIEW_PAGE_SIZE as u64 + 1
+                                    )),
                             )
                             .child(
                                 Button::new("next-page")
@@ -533,9 +536,7 @@ impl Render for TableTab {
                         .py_1()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child(
-                            "No unique index for pagination; row order may change between pages.",
-                        ),
+                        .child("No stable ordering available; row order may change between pages."),
                 )
             })
             .when(!changes.is_empty(), |this| {

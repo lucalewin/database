@@ -7,7 +7,7 @@ use gpui_kit::{AppContext as _, Context, Window};
 use std::time::Instant;
 use tokio::task::AbortHandle;
 
-use crate::database::table::{PreviewRequest, PreviewSort};
+use crate::database::table::{PREVIEW_PAGE_SIZE, PreviewRequest, PreviewSort};
 use crate::session::RequestKind;
 use crate::ui::explorer::DatabaseTarget;
 use crate::ui::workspace::TableTarget;
@@ -92,9 +92,9 @@ impl TableTab {
         }
         let mut request = self.request.clone();
         request.offset = if next {
-            request.offset.saturating_add(500)
+            request.offset.saturating_add(PREVIEW_PAGE_SIZE as u64)
         } else {
-            request.offset.saturating_sub(500)
+            request.offset.saturating_sub(PREVIEW_PAGE_SIZE as u64)
         };
         request.cursor = self.page_cursors.get(&request.offset).cloned();
         let target = self.tab_target.clone();
@@ -218,16 +218,16 @@ impl TableTab {
                         let offset = page.offset;
                         this.page_cursors.retain(|page_offset, _| *page_offset <= offset);
                         if let Some(cursor) = page.next_cursor {
-                            this.page_cursors.insert(offset.saturating_add(500), cursor);
+                            this.page_cursors.insert(offset.saturating_add(PREVIEW_PAGE_SIZE as u64), cursor);
                         }
                         this.stable_order = page.stable_order;
                         this.request = request;
                         this.request.offset = offset;
                         this.request.last_page = false;
-                        this.has_more = preview.rows.len() > 500;
-                        preview.rows.truncate(500);
+                        this.has_more = preview.rows.len() > PREVIEW_PAGE_SIZE;
+                        preview.rows.truncate(PREVIEW_PAGE_SIZE);
                         if let Some(snapshot) = &mut edit_snapshot {
-                            snapshot.rows = snapshot.rows.iter().take(500).cloned().collect();
+                            snapshot.rows = snapshot.rows.iter().take(PREVIEW_PAGE_SIZE).cloned().collect();
                         }
                         this.edits.outcome_unknown = false;
                         this.preview_connection_id = Some(connection_id);

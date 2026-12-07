@@ -208,21 +208,7 @@ impl DatabaseConnection for PostgresConnection {
         request: PreviewRequest,
     ) -> BoxFuture<'a, Result<PreviewPage, String>> {
         Box::pin(async move {
-            let page = table_preview::load_editable_preview(
-                &self.pool,
-                schema,
-                table,
-                allow_editing,
-                request,
-            )
-            .await?;
-            Ok(PreviewPage {
-                preview: page.preview,
-                snapshot: page.snapshot.map(table_edits::EditSnapshot::into_shared),
-                offset: page.offset,
-                next_cursor: page.next_cursor,
-                stable_order: page.stable_order,
-            })
+            table_preview::load_preview(&self.pool, schema, table, allow_editing, request).await
         })
     }
 

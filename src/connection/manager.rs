@@ -117,13 +117,23 @@ impl ManagedConnection {
         &self,
         schema: &str,
         table: &str,
-        request: PreviewRequest,
+        mut request: PreviewRequest,
     ) -> Result<PreviewPage, String> {
         let allow_editing = self.tier.allows_execution();
+        if request
+            .cursor
+            .as_ref()
+            .is_some_and(|cursor| !cursor.matches_scope(self.id, schema, table))
+        {
+            request.cursor = None;
+        }
         let mut page = self
             .session
             .preview_table(schema, table, allow_editing, request)
             .await?;
+        if let Some(cursor) = &mut page.next_cursor {
+            cursor.bind(self.id, schema, table);
+        }
         if allow_editing {
             if let Some(snapshot) = &mut page.snapshot {
                 snapshot.bind(self.id, schema, table);
@@ -366,6 +376,98 @@ mod tests {
                 unknown,
             },
         )
+    }
+
+    #[tokio::test]
+    async fn preview_cursors_are_opaque_and_scoped_to_the_originating_connection() {
+        use crate::database::table::PreviewCursor;
+
+        struct CursorConnection(Arc<AtomicUsize>);
+        impl DatabaseConnection for CursorConnection {
+            fn metadata(
+                &self,
+                _: Option<String>,
+                _: bool,
+            ) -> BoxFuture<'_, Result<DatabaseMetadata, String>> {
+                Box::pin(async { Err("not used".into()) })
+            }
+            fn ping(&self) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn execute_sql<'a>(
+                &'a self,
+                _: String,
+                _: String,
+            ) -> BoxFuture<'a, Result<QueryOutput, String>> {
+                Box::pin(async { Err("not used".into()) })
+            }
+            fn preview_table<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: bool,
+                request: PreviewRequest,
+            ) -> BoxFuture<'a, Result<PreviewPage, String>> {
+                Box::pin(async move {
+                    if request
+                        .cursor
+                        .as_ref()
+                        .and_then(PreviewCursor::token::<u32>)
+                        == Some(&42)
+                    {
+                        self.0.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(PreviewPage {
+                        preview: TablePreview {
+                            columns: vec![],
+                            rows: vec![],
+                        },
+                        snapshot: None,
+                        offset: 0,
+                        next_cursor: Some(PreviewCursor::new(42_u32)),
+                        stable_order: true,
+                    })
+                })
+            }
+        }
+        let seen = Arc::new(AtomicUsize::new(0));
+        let first = ManagedConnection::for_test(
+            "fake",
+            "profile",
+            "main",
+            ConnectionTier::Local,
+            CursorConnection(seen.clone()),
+        );
+        let second = ManagedConnection::for_test(
+            "fake",
+            "profile",
+            "main",
+            ConnectionTier::Local,
+            CursorConnection(seen.clone()),
+        );
+        let cursor = first
+            .preview_table_with_request("public", "items", PreviewRequest::default())
+            .await
+            .unwrap()
+            .next_cursor
+            .unwrap();
+        let request = PreviewRequest {
+            cursor: Some(cursor.clone()),
+            ..Default::default()
+        };
+        first
+            .preview_table_with_request("public", "items", request.clone())
+            .await
+            .unwrap();
+        first
+            .preview_table_with_request("public", "other", request.clone())
+            .await
+            .unwrap();
+        second
+            .preview_table_with_request("public", "items", request)
+            .await
+            .unwrap();
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

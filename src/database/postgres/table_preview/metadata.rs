@@ -1,0 +1,119 @@
+use serde::Deserialize;
+use sqlx::{Postgres, Transaction};
+
+use crate::database::postgres::table_edits::EditColumn;
+use crate::database::postgres::table_preview::quote_identifier;
+
+type EditableMetadata = (Vec<EditColumn>, Vec<String>);
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub(crate) struct CursorColumn {
+    pub(crate) name: String,
+    pub(crate) type_schema: String,
+    pub(crate) type_name: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PreviewColumn {
+    pub(crate) name: String,
+    pub(crate) type_schema: String,
+    pub(crate) type_name: String,
+    pub(crate) writable: bool,
+    pub(crate) primary_key: bool,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PreviewMetadata {
+    pub(crate) matches_relation: bool,
+    pub(crate) relation_kind: Option<String>,
+    pub(crate) columns: Vec<PreviewColumn>,
+    pub(crate) cursor_columns: Vec<CursorColumn>,
+    pub(crate) postgis_schema: Option<String>,
+}
+
+impl PreviewMetadata {
+    pub(crate) fn edit_metadata(&self) -> Result<Option<EditableMetadata>, String> {
+        if self.relation_kind.as_deref() != Some("r") {
+            return Ok(None);
+        }
+        let keys = self
+            .columns
+            .iter()
+            .filter(|column| column.primary_key)
+            .map(|column| column.name.clone())
+            .collect::<Vec<_>>();
+        if keys.is_empty() {
+            return Ok(None);
+        }
+        let columns = self
+            .columns
+            .iter()
+            .map(|column| {
+                let editable_type = if column.writable {
+                    Some(format!(
+                        "{}.{}",
+                        quote_identifier(&column.type_schema)?,
+                        quote_identifier(&column.type_name)?
+                    ))
+                } else {
+                    None
+                };
+                Ok(EditColumn {
+                    name: column.name.clone(),
+                    editable_type,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Some((columns, keys)))
+    }
+}
+
+/// Fetch catalog facts in one round trip. The caller first locks the relation;
+/// matches_relation checks its name and identity after the lock is acquired.
+pub(crate) async fn load_preview_metadata(
+    transaction: &mut Transaction<'_, Postgres>,
+    relation: i64,
+    schema: &str,
+    table: &str,
+) -> Result<PreviewMetadata, String> {
+    let encoded: String = sqlx::query_scalar(include_str!("metadata.sql"))
+        .bind(relation)
+        .bind(schema)
+        .bind(table)
+        .fetch_one(&mut **transaction)
+        .await
+        .map_err(|error| format!("Failed to load table metadata: {error}"))?;
+    serde_json::from_str(&encoded)
+        .map_err(|error| format!("Failed to decode table metadata: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::database::postgres::table_preview::metadata::PreviewMetadata;
+
+    #[test]
+    fn shared_metadata_keeps_qualified_types_and_generated_columns_read_only() {
+        let metadata: PreviewMetadata = serde_json::from_str(r#"{
+            "matches_relation": true,
+            "relation_kind": "r",
+            "columns": [
+                {"name":"id", "type_schema":"pg_catalog", "type_name":"int4", "writable":true, "primary_key":true},
+                {"name":"generated", "type_schema":"some schema", "type_name":"a\"b", "writable":false, "primary_key":false},
+                {"name":"custom", "type_schema":"some schema", "type_name":"a\"b", "writable":true, "primary_key":false}
+            ],
+            "cursor_columns": [{"name":"id", "type_schema":"pg_catalog", "type_name":"int4"}],
+            "postgis_schema": null
+        }"#).unwrap();
+        let (columns, keys) = metadata.edit_metadata().unwrap().unwrap();
+        assert_eq!(keys, ["id"]);
+        assert_eq!(
+            columns[0].editable_type.as_deref(),
+            Some("\"pg_catalog\".\"int4\"")
+        );
+        assert_eq!(columns[1].editable_type, None);
+        assert_eq!(
+            columns[2].editable_type.as_deref(),
+            Some("\"some schema\".\"a\"\"b\"")
+        );
+    }
+}

@@ -7,7 +7,8 @@ use crate::database::table::{
     EditSnapshot as SharedEditSnapshot, StagedEdits,
 };
 
-use super::table_preview::{editable_metadata, quote_identifier};
+use super::table_preview::quote_identifier;
+use crate::database::postgres::table_preview::metadata::load_preview_metadata;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EditColumn {
@@ -94,10 +95,12 @@ pub(crate) async fn apply_edits(
                 .into(),
         ));
     }
-    if editable_metadata(&mut tx, snapshot.relation)
+    let metadata = load_preview_metadata(&mut tx, snapshot.relation, schema, table)
         .await
-        .map_err(&reject)?
-        != Some((snapshot.columns.clone(), snapshot.keys.clone()))
+        .map_err(&reject)?;
+    if !metadata.matches_relation
+        || metadata.edit_metadata().map_err(&reject)?
+            != Some((snapshot.columns.clone(), snapshot.keys.clone()))
     {
         return Err(reject(
             "The table schema or primary key changed; discard and reload the preview.".into(),

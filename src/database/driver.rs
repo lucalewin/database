@@ -102,7 +102,10 @@ pub(crate) trait DatabaseConnection: Send + Sync {
     ) -> BoxFuture<'a, Result<QueryOutput, String>>;
 
     /// Engines that do not support previews must return an explicit error.
-    /// Editable values must correspond to the returned preview's row and column order.
+    /// Return at most `PREVIEW_PAGE_SIZE + 1` rows; the extra row indicates a
+    /// following page. Rows and any edit snapshot must share the same order.
+    /// Cursors are backend-owned and must be validated against the connection,
+    /// table and sort before use; drivers may fall back to the requested offset.
     /// An engine may return no edit snapshot for readonly or unsupported tables.
     fn preview_table<'a>(
         &'a self,
