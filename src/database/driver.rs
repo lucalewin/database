@@ -6,7 +6,7 @@ use crate::{
     connection::ConnectionTier,
     database::{
         query::QueryOutput,
-        table::{ApplyError, EditSnapshot, StagedEdits, TablePreview},
+        table::{ApplyError, EditSnapshot, PreviewPage, PreviewRequest, StagedEdits},
     },
 };
 
@@ -109,7 +109,8 @@ pub(crate) trait DatabaseConnection: Send + Sync {
         _schema: &'a str,
         _table: &'a str,
         _allow_editing: bool,
-    ) -> BoxFuture<'a, Result<(TablePreview, Option<EditSnapshot>), String>> {
+        _request: PreviewRequest,
+    ) -> BoxFuture<'a, Result<PreviewPage, String>> {
         Box::pin(async { Err("Table previews are not supported for this connection yet.".into()) })
     }
 

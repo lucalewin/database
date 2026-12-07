@@ -6,6 +6,7 @@ use gpui_kit::component::{
 use gpui_kit::{AppContext as _, Context, Window};
 use tokio::task::AbortHandle;
 
+use crate::database::table::{PreviewRequest, PreviewSort};
 use crate::ui::explorer::DatabaseTarget;
 use crate::ui::workspace::TableTarget;
 use crate::ui::workspace::table::{
@@ -49,6 +50,87 @@ impl TableTab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.load_table(database, schema, name, self.request.clone(), window, cx);
+    }
+
+    pub(crate) fn sort_by_column(
+        &mut self,
+        column: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_pending(cx) || self.preview_load.target.is_some() {
+            return;
+        }
+        let descending = self
+            .request
+            .sort
+            .as_ref()
+            .is_some_and(|sort| sort.column == column && !sort.descending);
+        let request = PreviewRequest {
+            sort: Some(PreviewSort { column, descending }),
+            offset: 0,
+            last_page: false,
+        };
+        let target = self.tab_target.clone();
+        self.load_table(
+            target.database,
+            target.schema,
+            target.name,
+            request,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn change_page(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_pending(cx) || self.preview_load.target.is_some() {
+            return;
+        }
+        let mut request = self.request.clone();
+        request.offset = if next {
+            request.offset.saturating_add(500)
+        } else {
+            request.offset.saturating_sub(500)
+        };
+        let target = self.tab_target.clone();
+        self.load_table(
+            target.database,
+            target.schema,
+            target.name,
+            request,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn edge_page(&mut self, last: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_pending(cx) || self.preview_load.target.is_some() {
+            return;
+        }
+        let mut request = self.request.clone();
+        request.offset = 0;
+        request.last_page = last;
+        let target = self.tab_target.clone();
+        self.load_table(
+            target.database,
+            target.schema,
+            target.name,
+            request,
+            window,
+            cx,
+        );
+    }
+
+    fn load_table(
+        &mut self,
+        database: DatabaseTarget,
+        schema: String,
+        name: String,
+        request: PreviewRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let target = TableTarget {
             database,
             schema,
@@ -81,9 +163,12 @@ impl TableTab {
         let connection_id = connection.id();
         self.preview_load.target = Some(target.clone());
         cx.notify();
-        let task = self
-            .runtime
-            .spawn(async move { connection.preview_table(&target.schema, &target.name).await });
+        let query_request = request.clone();
+        let task = self.runtime.spawn(async move {
+            connection
+                .preview_table_with_request(&target.schema, &target.name, query_request)
+                .await
+        });
         self.preview_load.pending = Some(task.abort_handle());
         cx.spawn_in(window, async move |this, cx| {
             let result = task
@@ -111,18 +196,33 @@ impl TableTab {
                 this.preview_load.pending = None;
                 let target = this.preview_load.target.take();
                 match result {
-                    Ok((preview, edit_snapshot)) => {
+                    Ok((mut preview, mut edit_snapshot, offset)) => {
+                        this.request = request;
+                        this.request.offset = offset;
+                        this.request.last_page = false;
+                        this.has_more = preview.rows.len() > 500;
+                        preview.rows.truncate(500);
+                        if let Some(snapshot) = &mut edit_snapshot {
+                            snapshot.rows = snapshot.rows.iter().take(500).cloned().collect();
+                        }
                         this.edits.outcome_unknown = false;
                         this.preview_connection_id = Some(connection_id);
                         this.target = target;
                         this.row_count = preview.rows.len();
                         this.column_count = preview.columns.len();
-                        let columns = columns_for_preview(&preview, window, cx);
+                        let mut columns = columns_for_preview(&preview, window, cx);
+                        for column in &mut columns {
+                            // Reserve room for the active sort indicator beside the label.
+                            column.width += window.rem_size();
+                        }
                         let mut delegate = WorkspaceTableDelegate::new(
                             preview, columns, window.rem_size() * 3.5,
                         );
                         delegate.edit_snapshot = edit_snapshot;
                         delegate.editor = Some(this.editor.clone());
+                        delegate.sort_target = Some(cx.entity().downgrade());
+                        delegate.sort = this.request.sort.clone();
+                        delegate.row_offset = this.request.offset;
                         let table = cx.new(|cx| {
                             TableState::new(delegate, window, cx)
                                 .cell_selectable(true)

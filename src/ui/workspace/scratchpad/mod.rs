@@ -11,7 +11,7 @@ use gpui_kit::{
         dock::{BasePanel, DockArea, Panel, PanelEvent, PanelId, TabGroup},
         input::{Editor, EditorState, highlight_characters},
         resizable::{ResizableState, resizable_panel, v_resizable},
-        table::{DataTable, TableState},
+        table::TableState,
     },
     div,
     prelude::FluentBuilder as _,
@@ -22,7 +22,7 @@ use tokio::runtime::Handle;
 
 use crate::database::query::QueryOutput;
 use crate::session::{ConnectionTier, Session};
-use crate::ui::workspace::table::{PREVIEW_TABLE_SIZE, columns_for_preview};
+use crate::ui::workspace::table::{columns_for_preview, workspace_data_table};
 
 use crate::ui::workspace::table::WorkspaceTableDelegate;
 use autocomplete::{SqlCompletionCatalog, SqlCompletionProvider};
@@ -402,7 +402,7 @@ impl Render for SqlScratchpad {
                                         }
                                     }
                                 })
-                                .child(DataTable::new(&table).with_size(PREVIEW_TABLE_SIZE).bordered(false).stripe(true).fixed_cols_border(true).accessibility_label("SQL results"))
+                                .child(workspace_data_table(&table, "SQL results"))
                         ))
                 )))
     }

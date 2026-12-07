@@ -19,6 +19,7 @@ use gpui_kit::{
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
+use crate::database::table::PreviewRequest;
 use crate::session::Session;
 
 use crate::ui::workspace::{CopySelection, EditCell, TableTarget};
@@ -48,7 +49,9 @@ pub(crate) struct TableTab {
     table_subscription: Option<Subscription>,
     target: Option<TableTarget>,
     preview_load: PreviewLoad,
+    request: PreviewRequest,
     row_count: usize,
+    has_more: bool,
     column_count: usize,
     error: Option<String>,
     editor: Entity<InputState>,
@@ -106,7 +109,9 @@ impl TableTab {
             table_subscription: None,
             target: None,
             preview_load: PreviewLoad::default(),
+            request: PreviewRequest::default(),
             row_count: 0,
+            has_more: false,
             column_count: 0,
             error: None,
             editor,
@@ -141,6 +146,18 @@ pub(crate) fn table_height(row_count: usize) -> gpui_kit::Pixels {
     // The table's horizontal scrollbar is an overlay at the bottom of its viewport.
     let rows = if row_count == 0 { 3 } else { row_count };
     PREVIEW_TABLE_SIZE.table_row_height() * (rows + 1) as f32 + Scrollbar::width() + px(2.)
+}
+
+pub(crate) fn workspace_data_table(
+    table: &Entity<TableState<WorkspaceTableDelegate>>,
+    label: &'static str,
+) -> DataTable<WorkspaceTableDelegate> {
+    DataTable::new(table)
+        .with_size(PREVIEW_TABLE_SIZE)
+        .bordered(false)
+        .stripe(true)
+        .fixed_cols_border(true)
+        .accessibility_label(label)
 }
 
 impl Drop for TableTab {
@@ -332,44 +349,142 @@ impl Render for TableTab {
                     .px_3()
                     .py_1()
                     .child(
-                        Button::new("apply-edits")
-                            .small()
-                            .success()
-                            .icon(IconName::ArrowUp)
-                            .accessibility_label("Apply staged changes")
-                            .tooltip("Apply staged changes")
-                            .disabled(
-                                change_count == 0
-                                    || self.edits.editing.is_some()
-                                    || self.edits.applying
-                                    || self.edits.outcome_unknown
-                                    || self.preview_load.target.is_some(),
-                            )
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.apply_changes(window, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("discard-edits")
+                        Button::new("refresh-table")
                             .small()
                             .ghost()
-                            .icon(IconName::Close)
-                            .accessibility_label("Discard staged changes and current edit")
-                            .tooltip("Discard staged changes and current edit")
-                            .disabled(
-                                (change_count == 0 && self.edits.editing.is_none())
-                                    || self.edits.applying,
-                            )
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.discard_edits(window, cx)),
-                            ),
+                            .icon(IconName::RefreshCw)
+                            .accessibility_label("Refresh table preview")
+                            .tooltip("Refresh table preview")
+                            .disabled(self.has_pending(cx) || self.preview_load.target.is_some())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let target = this.tab_target.clone();
+                                this.open_table(
+                                    target.database,
+                                    target.schema,
+                                    target.name,
+                                    window,
+                                    cx,
+                                );
+                            })),
                     )
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("{change_count} staged")),
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("first-page")
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::ChevronsLeft)
+                                    .accessibility_label("First page")
+                                    .tooltip("First page")
+                                    .disabled(
+                                        self.request.offset == 0
+                                            || self.has_pending(cx)
+                                            || self.preview_load.target.is_some(),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.edge_page(false, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("previous-page")
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::ChevronLeft)
+                                    .accessibility_label("Previous page")
+                                    .tooltip("Previous page")
+                                    .disabled(
+                                        self.request.offset == 0
+                                            || self.has_pending(cx)
+                                            || self.preview_load.target.is_some(),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.change_page(false, window, cx)
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("Page {}", self.request.offset / 500 + 1)),
+                            )
+                            .child(
+                                Button::new("next-page")
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::ChevronRight)
+                                    .accessibility_label("Next page")
+                                    .tooltip("Next page")
+                                    .disabled(
+                                        !self.has_more
+                                            || self.has_pending(cx)
+                                            || self.preview_load.target.is_some(),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.change_page(true, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("last-page")
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::ChevronsRight)
+                                    .accessibility_label("Last page")
+                                    .tooltip("Last page")
+                                    .disabled(
+                                        !self.has_more
+                                            || self.has_pending(cx)
+                                            || self.preview_load.target.is_some(),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.edge_page(true, window, cx)
+                                    })),
+                            ),
                     )
+                    .child(div().flex_1())
+                    .when(change_count > 0 || self.edits.editing.is_some(), |bar| {
+                        bar.child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("{change_count} staged")),
+                        )
+                        .child(
+                            Button::new("apply-edits")
+                                .small()
+                                .success()
+                                .label("Apply")
+                                .accessibility_label("Apply staged changes")
+                                .tooltip("Apply staged changes")
+                                .disabled(
+                                    change_count == 0
+                                        || self.edits.editing.is_some()
+                                        || self.edits.applying
+                                        || self.edits.outcome_unknown
+                                        || self.preview_load.target.is_some(),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_changes(window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("discard-edits")
+                                .small()
+                                .ghost()
+                                .label("Discard")
+                                .accessibility_label("Discard staged changes and current edit")
+                                .tooltip("Discard staged changes and current edit")
+                                .disabled(
+                                    (change_count == 0 && self.edits.editing.is_none())
+                                        || self.edits.applying,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.discard_edits(window, cx)
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("edit-cell")
                             .small()
@@ -609,14 +724,7 @@ impl Render for TableTab {
                                 .absolute()
                                 .inset_0()
                             })
-                            .child(
-                                DataTable::new(&table)
-                                    .with_size(PREVIEW_TABLE_SIZE)
-                                    .bordered(false)
-                                    .stripe(true)
-                                    .fixed_cols_border(true)
-                                    .accessibility_label("Table preview"),
-                            ),
+                            .child(workspace_data_table(&table, "Table preview")),
                     ),
                 )
             })

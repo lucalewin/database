@@ -5,8 +5,11 @@ use uuid::Uuid;
 use crate::database::{
     driver::{DatabaseConnection, DatabaseDriver, DatabaseMetadata},
     query::QueryOutput,
-    table::{ApplyError, EditSnapshot, StagedEdits, TablePreview},
+    table::{ApplyError, EditSnapshot, PreviewPage, PreviewRequest, StagedEdits},
 };
+
+#[cfg(test)]
+use crate::database::table::TablePreview;
 
 use super::ConnectionTier;
 
@@ -99,15 +102,27 @@ impl ManagedConnection {
         self.session.execute_sql(schema, sql).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn preview_table(
         &self,
         schema: &str,
         table: &str,
     ) -> Result<(TablePreview, Option<EditSnapshot>), String> {
+        self.preview_table_with_request(schema, table, PreviewRequest::default())
+            .await
+            .map(|(preview, snapshot, _)| (preview, snapshot))
+    }
+
+    pub(crate) async fn preview_table_with_request(
+        &self,
+        schema: &str,
+        table: &str,
+        request: PreviewRequest,
+    ) -> Result<PreviewPage, String> {
         let allow_editing = self.tier.allows_execution();
-        let (preview, mut snapshot) = self
+        let (preview, mut snapshot, offset) = self
             .session
-            .preview_table(schema, table, allow_editing)
+            .preview_table(schema, table, allow_editing, request)
             .await?;
         if allow_editing {
             if let Some(snapshot) = &mut snapshot {
@@ -116,7 +131,7 @@ impl ManagedConnection {
         } else {
             snapshot = None;
         }
-        Ok((preview, snapshot))
+        Ok((preview, snapshot, offset))
     }
 
     pub(crate) async fn apply_table_edits(
@@ -284,7 +299,8 @@ mod tests {
             schema: &'a str,
             table: &'a str,
             allow_editing: bool,
-        ) -> BoxFuture<'a, Result<(TablePreview, Option<EditSnapshot>), String>> {
+            _request: PreviewRequest,
+        ) -> BoxFuture<'a, Result<PreviewPage, String>> {
             Box::pin(async move {
                 assert_eq!((schema, table), ("public", "example"));
                 self.preview_flags
@@ -304,7 +320,7 @@ mod tests {
                     "fake token",
                 );
                 // Return a token even when editing is disallowed to test the manager's guard.
-                Ok((preview, Some(snapshot)))
+                Ok((preview, Some(snapshot), 0))
             })
         }
         fn apply_table_edits<'a>(

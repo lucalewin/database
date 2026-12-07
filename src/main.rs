@@ -156,7 +156,7 @@ impl ViewerWorkspace {
 impl Render for ViewerWorkspace {
     fn render(
         &mut self,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl gpui_kit::prelude::IntoElement {
         let explorer = self.session.read(cx);

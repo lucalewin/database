@@ -1,6 +1,6 @@
 use sqlx::{AssertSqlSafe, PgPool, Postgres, Row, Transaction};
 
-use crate::database::table::TablePreview;
+use crate::database::table::{PreviewRequest, TablePreview};
 
 use super::table_edits::{EditColumn, EditRow, EditSnapshot};
 
@@ -13,8 +13,9 @@ pub(crate) async fn load_editable_preview(
     schema: &str,
     table: &str,
     allow_editing: bool,
-) -> Result<(TablePreview, Option<EditSnapshot>), String> {
-    load_preview(pool, schema, table, allow_editing).await
+    request: PreviewRequest,
+) -> Result<(TablePreview, Option<EditSnapshot>, u64), String> {
+    load_preview(pool, schema, table, allow_editing, request).await
 }
 
 async fn load_preview(
@@ -22,7 +23,8 @@ async fn load_preview(
     schema: &str,
     table: &str,
     allow_editing: bool,
-) -> Result<(TablePreview, Option<EditSnapshot>), String> {
+    request: PreviewRequest,
+) -> Result<(TablePreview, Option<EditSnapshot>, u64), String> {
     let qualified = format!("{}.{}", quote_identifier(schema)?, quote_identifier(table)?);
     let context = format!("{schema:?}.{table:?}");
     let mut transaction = pool
@@ -92,6 +94,12 @@ async fn load_preview(
         .map(|(_, type_name)| matches!(type_name.as_str(), "geometry" | "geography"))
         .collect();
     let columns: Vec<String> = column_metadata.into_iter().map(|(name, _)| name).collect();
+    let relation_kind: String =
+        sqlx::query_scalar("SELECT relkind::text FROM pg_catalog.pg_class WHERE oid::bigint = $1")
+            .bind(relation)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(|error| format!("Failed to inspect table {context}: {error}"))?;
     let postgis_function = if spatial_columns.contains(&true) {
         let schema: Option<String> = sqlx::query_scalar(
             "SELECT n.nspname::text FROM pg_catalog.pg_extension e \
@@ -179,14 +187,30 @@ async fn load_preview(
     } else {
         String::new()
     };
+    let order = preview_order(&columns, &relation_kind, &request)?;
+    let offset = if request.last_page {
+        let count_sql = format!(
+            "SELECT count(*) FROM {qualified} AS t WHERE pg_catalog.to_regclass($1)::oid::bigint = $2"
+        );
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(count_sql))
+            .bind(&qualified)
+            .bind(relation)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(|error| format!("Failed to count rows for {context}: {error}"))?;
+        last_page_offset(count)
+    } else {
+        i64::try_from(request.offset).map_err(|_| "Preview offset is too large")?
+    };
     let sql = format!(
         "SELECT {selection}{edit_selection} FROM {qualified} AS t \
-         WHERE pg_catalog.to_regclass($1)::oid::bigint = $2 LIMIT $3"
+         WHERE pg_catalog.to_regclass($1)::oid::bigint = $2{order} LIMIT $3 OFFSET $4"
     );
     let result = sqlx::query(AssertSqlSafe(sql))
         .bind(&qualified)
         .bind(relation)
-        .bind(MAX_PREVIEW_ROWS)
+        .bind(MAX_PREVIEW_ROWS + 1)
+        .bind(offset)
         .fetch_all(&mut *transaction)
         .await
         .map_err(|error| format!("Failed to load rows for {context}: {error}"))?;
@@ -276,7 +300,11 @@ async fn load_preview(
         keys,
         rows: edit_rows,
     });
-    Ok((TablePreview { columns, rows }, edit))
+    Ok((TablePreview { columns, rows }, edit, offset as u64))
+}
+
+fn last_page_offset(count: i64) -> i64 {
+    count.saturating_sub(1).max(0) / MAX_PREVIEW_ROWS * MAX_PREVIEW_ROWS
 }
 
 pub(super) async fn editable_metadata(
@@ -328,6 +356,33 @@ pub(super) fn quote_identifier(identifier: &str) -> Result<String, String> {
     Ok(format!("\"{}\"", identifier.replace('"', "\"\"")))
 }
 
+fn preview_order(
+    columns: &[String],
+    relation_kind: &str,
+    request: &PreviewRequest,
+) -> Result<String, String> {
+    let mut order = match &request.sort {
+        Some(sort) if columns.contains(&sort.column) => format!(
+            "t.{} {}",
+            quote_identifier(&sort.column)?,
+            if sort.descending { "DESC" } else { "ASC" }
+        ),
+        Some(_) => return Err("The sorted column no longer exists.".into()),
+        None => String::new(),
+    };
+    // Physical row identity breaks ties for local tables, including partitions.
+    if matches!(relation_kind, "r" | "p") {
+        if !order.is_empty() {
+            order.push_str(", ");
+        }
+        order.push_str("t.tableoid, t.ctid");
+    }
+    if !order.is_empty() {
+        order = format!(" ORDER BY {order}");
+    }
+    Ok(order)
+}
+
 fn format_json_value(value: Option<String>) -> Result<Option<String>, String> {
     match value {
         Some(value) if value.starts_with('"') => serde_json::from_str::<String>(&value)
@@ -342,6 +397,41 @@ fn format_json_value(value: Option<String>) -> Result<Option<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_order_quotes_valid_columns_and_breaks_ties() {
+        use crate::database::table::PreviewSort;
+        let columns = vec!["a\"b".to_owned()];
+        let mut request = PreviewRequest {
+            sort: Some(PreviewSort {
+                column: columns[0].clone(),
+                descending: false,
+            }),
+            offset: 500,
+            last_page: false,
+        };
+        assert_eq!(
+            preview_order(&columns, "r", &request).unwrap(),
+            " ORDER BY t.\"a\"\"b\" ASC, t.tableoid, t.ctid"
+        );
+        request.sort.as_mut().unwrap().descending = true;
+        assert_eq!(
+            preview_order(&columns, "p", &request).unwrap(),
+            " ORDER BY t.\"a\"\"b\" DESC, t.tableoid, t.ctid"
+        );
+        request.sort.as_mut().unwrap().column = "missing".into();
+        assert!(preview_order(&columns, "r", &request).is_err());
+    }
+
+    #[test]
+    fn last_page_starts_at_the_final_nonempty_page() {
+        assert_eq!(last_page_offset(0), 0);
+        assert_eq!(last_page_offset(1), 0);
+        assert_eq!(last_page_offset(500), 0);
+        assert_eq!(last_page_offset(501), 500);
+        assert_eq!(last_page_offset(1000), 500);
+        assert_eq!(last_page_offset(1001), 1000);
+    }
 
     #[test]
     fn identifiers_are_individually_quoted_and_reject_invalid_names() {

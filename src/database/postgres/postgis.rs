@@ -67,9 +67,11 @@ impl<'a> Reader<'a> {
         let base_type = geometry_type(type_word).ok_or(())?;
         let has_srid = type_word & 0x2000_0000 != 0;
         let has_bbox = type_word & 0x1000_0000 != 0;
-        if has_srid {
-            self.u32(little_endian)?;
-        }
+        let srid = if has_srid {
+            Some(self.u32(little_endian)?)
+        } else {
+            None
+        };
         if has_bbox {
             for _ in 0..dimensions.coordinate_count() * 2 {
                 self.f64(little_endian)?;
@@ -107,6 +109,7 @@ impl<'a> Reader<'a> {
         Ok(Geometry {
             geometry_type: base_type,
             dimensions,
+            srid,
             payload,
         })
     }
@@ -314,12 +317,16 @@ fn geometry_type(type_word: u32) -> Option<GeometryType> {
 struct Geometry {
     geometry_type: GeometryType,
     dimensions: Dimensions,
+    srid: Option<u32>,
     payload: GeometryPayload,
 }
 
 impl Geometry {
     fn wkt(&self) -> String {
         let mut output = String::new();
+        if let Some(srid) = self.srid {
+            output.push_str(&format!("SRID={srid};"));
+        }
         self.write_full(&mut output);
         output
     }
@@ -509,7 +516,7 @@ mod tests {
     fn converts_dimensions_srid_and_nested_geometries() {
         assert_eq!(
             wkt("0101000020E6100000000000000000F03F0000000000000040"),
-            "POINT (1 2)"
+            "SRID=4326;POINT (1 2)"
         );
         assert_eq!(
             wkt("0101000080000000000000F03F00000000000000400000000000000840"),

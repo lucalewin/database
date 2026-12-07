@@ -11,7 +11,7 @@ use crate::{
     database::{
         driver::{ColumnMetadata, DatabaseConnection, DatabaseDriver, DatabaseMetadata},
         query::QueryOutput,
-        table::{ApplyError, EditSnapshot, StagedEdits, TablePreview},
+        table::{ApplyError, EditSnapshot, PreviewPage, PreviewRequest, StagedEdits},
     },
 };
 
@@ -205,14 +205,21 @@ impl DatabaseConnection for PostgresConnection {
         schema: &'a str,
         table: &'a str,
         allow_editing: bool,
-    ) -> BoxFuture<'a, Result<(TablePreview, Option<EditSnapshot>), String>> {
+        request: PreviewRequest,
+    ) -> BoxFuture<'a, Result<PreviewPage, String>> {
         Box::pin(async move {
-            let (preview, snapshot) =
-                table_preview::load_editable_preview(&self.pool, schema, table, allow_editing)
-                    .await?;
+            let (preview, snapshot, offset) = table_preview::load_editable_preview(
+                &self.pool,
+                schema,
+                table,
+                allow_editing,
+                request,
+            )
+            .await?;
             Ok((
                 preview,
                 snapshot.map(table_edits::EditSnapshot::into_shared),
+                offset,
             ))
         })
     }

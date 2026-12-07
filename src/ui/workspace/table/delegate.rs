@@ -1,15 +1,15 @@
 use gpui_kit::component::{
-    Sizable,
+    Icon, Sizable,
     input::{Input, InputState},
     table::{Column, TableDelegate, TableEvent, TableSelection, TableState},
 };
 use gpui_kit::{
     App, Context, Entity, Focusable as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement as _, Pixels, SharedString, Window, deferred, div, px,
+    ParentElement as _, Pixels, SharedString, WeakEntity, Window, deferred, div, px,
 };
 
-use crate::database::table::{EditSnapshot, StagedEdits, TablePreview};
-use crate::ui::workspace::table::preview_cell_display;
+use crate::database::table::{EditSnapshot, PreviewSort, StagedEdits, TablePreview};
+use crate::ui::workspace::table::{TableTab, preview_cell_display};
 use gpui_kit::{
     InteractiveElement as _, StatefulInteractiveElement as _, Styled as _,
     component::ActiveTheme as _, prelude::FluentBuilder as _,
@@ -38,6 +38,9 @@ pub(crate) struct WorkspaceTableDelegate {
     pub(crate) edits: StagedEdits,
     pub(crate) editor: Option<Entity<InputState>>,
     pub(crate) editing: Option<(usize, usize)>,
+    pub(crate) sort_target: Option<WeakEntity<TableTab>>,
+    pub(crate) sort: Option<PreviewSort>,
+    pub(crate) row_offset: u64,
 }
 
 impl WorkspaceTableDelegate {
@@ -65,6 +68,9 @@ impl WorkspaceTableDelegate {
             edits: StagedEdits::default(),
             editor: None,
             editing: None,
+            sort_target: None,
+            sort: None,
+            row_offset: 0,
         }
     }
 
@@ -154,14 +160,14 @@ impl WorkspaceTableDelegate {
 
     pub(crate) fn cell_text_at(&self, row_ix: usize, col_ix: usize) -> String {
         match col_ix.checked_sub(1) {
-            None => (row_ix + 1).to_string(),
+            None => (self.row_offset + row_ix as u64 + 1).to_string(),
             Some(ix) => self.value_at(row_ix, ix).unwrap_or("NULL").to_owned(),
         }
     }
 
     pub(crate) fn cell_label_at(&self, row_ix: usize, col_ix: usize) -> String {
         match col_ix.checked_sub(1) {
-            None => format!("Row {}", row_ix + 1),
+            None => format!("Row {}", self.row_offset + row_ix as u64 + 1),
             Some(ix) => self.value_at(row_ix, ix).unwrap_or("SQL NULL").to_owned(),
         }
     }
@@ -214,6 +220,50 @@ pub(crate) fn append_csv_value(csv: &mut String, value: &str) {
 }
 
 impl TableDelegate for WorkspaceTableDelegate {
+    fn render_th(
+        &mut self,
+        col_ix: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let column = self.column_at(col_ix);
+        let name = column.name.clone();
+        let key = column.key.to_string();
+        let target = self.sort_target.clone().filter(|_| col_ix > 0);
+        let indicator = self
+            .sort
+            .as_ref()
+            .filter(|sort| sort.column == key)
+            .map(|sort| {
+                if sort.descending {
+                    gpui_kit::assets::IconName::ArrowDown
+                } else {
+                    gpui_kit::assets::IconName::ArrowUp
+                }
+            });
+        div()
+            .id(("workspace-sort", col_ix))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_1()
+            .when(col_ix == 0, |header| header.justify_end())
+            .child(div().min_w_0().truncate().child(name))
+            .when_some(indicator, |header, icon| {
+                header.child(div().flex_shrink_0().child(Icon::new(icon).xsmall()))
+            })
+            .when_some(target, |header, target| {
+                header.on_click(move |_, window, cx| {
+                    let target = target.clone();
+                    let key = key.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = target.update(cx, |tab, cx| tab.sort_by_column(key, window, cx));
+                    });
+                    cx.stop_propagation();
+                })
+            })
+    }
+
     fn columns_count(&self, _: &App) -> usize {
         self.columns.len() + 1
     }

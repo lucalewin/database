@@ -99,6 +99,19 @@ pub(crate) async fn execute(
         .await
         .map_err(|error| format!("Could not set statement timeout: {error}"))?;
 
+    // Simple-query results may describe custom types by OID without resolving
+    // their names. Resolve PostGIS types before starting the result stream.
+    let spatial_oids: Vec<i64> = sqlx::query_scalar(
+        "SELECT t.oid::bigint FROM pg_catalog.pg_type t \
+         JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_type'::regclass AND d.objid = t.oid \
+         JOIN pg_catalog.pg_extension e ON e.oid = d.refobjid \
+         WHERE d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.deptype = 'e' \
+         AND e.extname = 'postgis' AND t.typname IN ('geometry', 'geography')",
+    )
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(|error| format!("Could not identify spatial types: {error}"))?;
+
     let mut output = Output::new();
     let mut current = None;
     let mut has_rows = false;
@@ -117,8 +130,13 @@ pub(crate) async fn execute(
                         let mut columns = Vec::new();
                         spatial_columns.clear();
                         for column in row.columns().iter().take(MAX_COLUMNS) {
-                            spatial_columns
-                                .push(postgis::is_spatial_type(column.type_info().name()));
+                            let type_info = column.type_info();
+                            spatial_columns.push(
+                                postgis::is_spatial_type(type_info.name())
+                                    || type_info.oid().is_some_and(|oid| {
+                                        spatial_oids.contains(&i64::from(oid.0))
+                                    }),
+                            );
                             let name = output.value(column.name());
                             if !output.reserve(24 + name.len()) {
                                 break;

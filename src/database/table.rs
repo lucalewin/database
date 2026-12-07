@@ -9,6 +9,21 @@ pub(crate) struct TablePreview {
     pub(crate) rows: Vec<Vec<Option<String>>>,
 }
 
+pub(crate) type PreviewPage = (TablePreview, Option<EditSnapshot>, u64);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PreviewRequest {
+    pub(crate) sort: Option<PreviewSort>,
+    pub(crate) offset: u64,
+    pub(crate) last_page: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PreviewSort {
+    pub(crate) column: String,
+    pub(crate) descending: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct EditColumn {
     pub(crate) name: String,
