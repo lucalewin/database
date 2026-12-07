@@ -1,4 +1,4 @@
-use std::{cell::RefCell, rc::Rc, time::Instant};
+use std::{cell::RefCell, ops::Range, rc::Rc, time::Instant};
 
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
@@ -9,7 +9,10 @@ use gpui_kit::{
         ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         dock::{BasePanel, DockArea, Panel, PanelEvent, PanelId, TabGroup},
-        input::{Editor, EditorState, highlight_characters},
+        input::{
+            Editor, EditorState, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
+            highlight_characters,
+        },
         resizable::{ResizableState, resizable_panel, v_resizable},
         table::TableState,
         tooltip::Tooltip,
@@ -54,6 +57,9 @@ pub(crate) struct SqlScratchpad {
     show_separator: bool,
     _tab_group_subscription: Option<Subscription>,
     editor: Entity<EditorState>,
+    statement_decoration: RangeDecorationCollection,
+    highlighted_document: String,
+    highlighted_statement: Option<Range<usize>>,
     split: Entity<ResizableState>,
     explorer: Entity<Session>,
     runtime: Handle,
@@ -93,12 +99,18 @@ impl SqlScratchpad {
             lsp.set_completion_highlighter(Rc::new(highlight_characters));
             state
         });
+        let statement_decoration = editor.update(cx, |editor, cx| {
+            editor.create_range_decorations_collection(Vec::new(), cx)
+        });
         let catalog = completion_catalog.clone();
         let explorer_subscription = cx.observe(&explorer, move |_, state, cx| {
             *catalog.borrow_mut() = SqlCompletionCatalog::from_explorer(state.read(cx));
             cx.notify();
         });
-        let editor_subscription = cx.observe(&editor, |_, _, cx| cx.notify());
+        let editor_subscription = cx.observe(&editor, |this, _, cx| {
+            this.update_statement_highlight(cx);
+            cx.notify();
+        });
         Self {
             tab_number,
 
@@ -106,6 +118,9 @@ impl SqlScratchpad {
             show_separator: false,
             _tab_group_subscription: None,
             editor,
+            statement_decoration,
+            highlighted_document: String::new(),
+            highlighted_statement: None,
             split: cx.new(|_| ResizableState::default()),
             explorer,
             runtime,
@@ -119,6 +134,44 @@ impl SqlScratchpad {
             table: None,
             _explorer_subscription: explorer_subscription,
             _editor_subscription: editor_subscription,
+        }
+    }
+
+    fn update_statement_highlight(&mut self, cx: &mut Context<Self>) {
+        let editor = self.editor.read(cx);
+        let document = editor.value();
+        let cursor = editor.cursor();
+        let selection = editor.selected_range();
+
+        if self.highlighted_document != document.as_ref() {
+            self.highlighted_document = document.to_string();
+            self.highlighted_statement = None;
+        }
+        let range = if selection.is_empty() {
+            if !self.highlighted_statement.as_ref().is_some_and(|range| {
+                range.contains(&cursor) || (cursor == document.len() && cursor == range.end)
+            }) {
+                self.highlighted_statement =
+                    statement::statement_at(&document, cursor).ok().flatten();
+            }
+            self.highlighted_statement.as_ref().and_then(|range| {
+                let text = document.get(range.clone())?;
+                let start = range.start + text.len() - text.trim_start().len();
+                let end = range.start + text.trim_end().len();
+                (start < end).then_some(start..end)
+            })
+        } else {
+            None
+        };
+        let ranges: Vec<_> = range.into_iter().collect();
+        if self.statement_decoration.get_ranges(cx) != ranges {
+            self.statement_decoration.set(
+                ranges
+                    .into_iter()
+                    .map(|range| RangeDecoration::new(range).with_style(RangeDecorationStyle::Fill))
+                    .collect(),
+                cx,
+            );
         }
     }
 
