@@ -10,8 +10,8 @@ use crate::connection::manager::{ConnectionManager, ManagedConnection};
 use crate::database::driver::ColumnMetadata;
 
 use crate::connection::postgres::{
-    ConnectionConfig, PreparedProfile, ProfileSaveResult, load_profiles, read_last_connection,
-    restore_connection,
+    ConnectionConfig, PreparedProfile, PreparedProfileEdit, ProfileChanges, ProfileSaveResult,
+    load_profiles, read_last_connection, restore_connection,
 };
 use crate::connection::remember::LastConnectionWriter;
 pub use crate::connection::{ConnectionTier, postgres::ConnectionProfile};
@@ -203,6 +203,44 @@ impl Session {
     ) {
         self.install_saved_profiles(profiles);
         self.select_connection(id, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn begin_edit_connection(
+        &self,
+        id: &str,
+        changes: ProfileChanges,
+    ) -> Result<tokio::task::JoinHandle<ProfileSaveResult>, String> {
+        let profile = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id() == id)
+            .ok_or("This connection no longer exists.")?;
+        let edit = PreparedProfileEdit::new(
+            profile,
+            changes.name,
+            changes.address,
+            changes.password,
+            changes.clear_password,
+            changes.tier,
+            changes.disable_tls,
+        )?;
+        Ok(self.runtime.spawn_blocking(move || edit.save()))
+    }
+
+    pub(crate) fn finish_edit_connection(
+        &mut self,
+        profiles: Vec<ConnectionProfile>,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.active_connection_id() == Some(id);
+        self.invalidate_pending();
+        self.install_saved_profiles(profiles);
+        if active {
+            self.metadata = None;
+            self.select_connection(id, cx);
+        }
         cx.notify();
     }
 

@@ -11,6 +11,7 @@ use gpui_kit::{
 use tokio::runtime::Handle;
 
 use crate::session::Session;
+use crate::ui::connections::ConnectionOverview;
 use crate::ui::explorer::DatabaseTarget;
 use scratchpad::SqlScratchpad;
 use table::TableTab;
@@ -63,6 +64,7 @@ pub(crate) struct Workspace {
     runtime: Handle,
     table_tabs: Vec<TableTabEntry>,
     scratchpads: Vec<Entity<SqlScratchpad>>,
+    connection_overview: Option<Entity<ConnectionOverview>>,
     next_scratchpad_number: u64,
     _dock_subscription: Subscription,
 }
@@ -87,6 +89,7 @@ impl Workspace {
             runtime,
             table_tabs: Vec::new(),
             scratchpads: Vec::new(),
+            connection_overview: None,
             next_scratchpad_number: 1,
             _dock_subscription: dock_subscription,
         };
@@ -100,6 +103,13 @@ impl Workspace {
             .retain(|tab| dock.panel(PanelId::from(tab.panel.entity_id())).is_some());
         self.scratchpads
             .retain(|panel| dock.panel(PanelId::from(panel.entity_id())).is_some());
+        if self
+            .connection_overview
+            .as_ref()
+            .is_some_and(|panel| dock.panel(PanelId::from(panel.entity_id())).is_none())
+        {
+            self.connection_overview = None;
+        }
         cx.notify();
     }
 
@@ -111,6 +121,31 @@ impl Workspace {
         self.table_tabs
             .iter()
             .find_map(|tab| tab.panel.read(cx).loading_table())
+    }
+
+    pub fn open_connections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.connection_overview.is_none() {
+            let panel = cx.new(|cx| {
+                ConnectionOverview::new(self.session.clone(), self.dock_area.clone(), window, cx)
+            });
+            self.dock_area.update(cx, |dock, cx| {
+                dock.add_panel_view(
+                    panel_handle(panel.clone()),
+                    DockPlacement::Center,
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            self.connection_overview = Some(panel);
+        }
+        if let Some(panel) = &self.connection_overview {
+            let id = PanelId::from(panel.entity_id());
+            self.dock_area
+                .update(cx, |dock, cx| dock.select_panel(id, window, cx));
+            panel.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
     }
 
     pub fn open_scratchpad(&mut self, window: &mut Window, cx: &mut Context<Self>) {

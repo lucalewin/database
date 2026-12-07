@@ -177,6 +177,7 @@ pub struct ConnectionProfile {
     name: String,
     tier: ConnectionTier,
     connection: Option<ConnectionConfig>,
+    spec: Option<ProfileSpec>,
 }
 
 impl ConnectionProfile {
@@ -193,6 +194,26 @@ impl ConnectionProfile {
         self.connection.is_some()
     }
 
+    pub(crate) fn saved_url(&self) -> Option<&str> {
+        self.spec.as_ref()?.url.as_deref()
+    }
+
+    pub(crate) fn url_env(&self) -> Option<&str> {
+        self.spec.as_ref()?.url_env.as_deref()
+    }
+
+    pub(crate) fn disable_tls(&self) -> bool {
+        self.spec
+            .as_ref()
+            .is_some_and(|spec| matches!(spec.tls, TlsPolicy::Disable))
+    }
+
+    pub(crate) fn has_saved_password(&self) -> bool {
+        self.spec
+            .as_ref()
+            .is_some_and(|spec| spec.password_in_keyring)
+    }
+
     pub(crate) fn connection(&self) -> Option<&ConnectionConfig> {
         self.connection.as_ref()
     }
@@ -204,6 +225,7 @@ impl ConnectionProfile {
             name: connection.name.clone(),
             tier: connection.tier,
             connection: Some(connection),
+            spec: None,
         }
     }
 }
@@ -256,10 +278,11 @@ fn parse_profiles(
             Some(connection)
         });
         profiles.push(ConnectionProfile {
-            id: spec.id,
-            name: spec.name,
+            id: spec.id.clone(),
+            name: spec.name.clone(),
             tier: spec.tier,
             connection,
+            spec: Some(spec),
         });
     }
     Ok(profiles)
@@ -412,6 +435,173 @@ impl PreparedProfile {
         let id = self.spec.id.clone();
         let profiles = save_profile_with_password(&self.path, self.spec, &self.password)?;
         Ok((profiles, id))
+    }
+}
+
+pub(crate) struct PreparedProfileEdit {
+    path: PathBuf,
+    original: ProfileSpec,
+    updated: ProfileSpec,
+    password: String,
+    clear_password: bool,
+}
+
+pub(crate) struct ProfileChanges {
+    pub(crate) name: String,
+    pub(crate) address: String,
+    pub(crate) password: String,
+    pub(crate) clear_password: bool,
+    pub(crate) tier: ConnectionTier,
+    pub(crate) disable_tls: bool,
+}
+
+impl PreparedProfileEdit {
+    pub(crate) fn new(
+        profile: &ConnectionProfile,
+        name: String,
+        address: String,
+        password: String,
+        clear_password: bool,
+        tier: ConnectionTier,
+        disable_tls: bool,
+    ) -> Result<Self, String> {
+        let original = profile
+            .spec
+            .clone()
+            .ok_or("This connection cannot be edited.")?;
+        let name = name.trim();
+        let address = address.trim();
+        if name.is_empty() || name.chars().any(char::is_control) {
+            return Err("Enter a connection name without control characters.".into());
+        }
+        if disable_tls && tier != ConnectionTier::Local {
+            return Err("TLS can only be disabled for Local connections.".into());
+        }
+        let mut updated = original.clone();
+        updated.name = name.into();
+        updated.tier = tier;
+        updated.tls = if disable_tls {
+            TlsPolicy::Disable
+        } else {
+            TlsPolicy::VerifyFull
+        };
+        if original.url_env.is_some() {
+            if address.is_empty()
+                || !address
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return Err("Enter a valid URL environment variable name.".into());
+            }
+            if !password.is_empty() || clear_password {
+                return Err(
+                    "Environment-based connections obtain credentials from their URL.".into(),
+                );
+            }
+            updated.url_env = Some(address.into());
+        } else {
+            if !is_safe_saved_url(address) || ConnectionConfig::remote(tier, address).is_none() {
+                return Err("Enter a valid PostgreSQL URL without a password, query parameters, or fragment.".into());
+            }
+            updated.url = Some(address.into());
+            updated.password_in_keyring = if clear_password {
+                false
+            } else {
+                original.password_in_keyring || !password.is_empty()
+            };
+        }
+        if clear_password && !password.is_empty() {
+            return Err("Enter a new password or remove the saved password, not both.".into());
+        }
+        Ok(Self {
+            path: profile_path().ok_or("Configuration directory is unavailable")?,
+            original,
+            updated,
+            password,
+            clear_password,
+        })
+    }
+
+    pub(crate) fn save(self) -> ProfileSaveResult {
+        let change_secret =
+            !self.password.is_empty() || (self.clear_password && self.original.password_in_keyring);
+        let secret = if change_secret {
+            Some(keyring_entry(&self.original.id)?)
+        } else {
+            None
+        };
+        self.save_with_entry(secret.as_ref())
+    }
+
+    fn save_with_entry(self, secret: Option<&keyring::Entry>) -> ProfileSaveResult {
+        self.save_with_writer(secret, atomic_write)
+    }
+
+    fn save_with_writer(
+        self,
+        secret: Option<&keyring::Entry>,
+        write: impl FnOnce(&Path, &[u8]) -> Result<(), String>,
+    ) -> ProfileSaveResult {
+        let contents = std::fs::read_to_string(&self.path)
+            .map_err(|_| "Could not read connection configuration. Check permissions.")?;
+        parse_profiles(&contents, |name| std::env::var(name).ok()).map_err(str::to_owned)?;
+        let mut file: ProfileFile =
+            serde_json::from_str(&contents).map_err(|_| "Invalid connection configuration")?;
+        let entry = file
+            .connections
+            .iter_mut()
+            .find(|spec| spec.id == self.original.id)
+            .ok_or("This connection no longer exists.")?;
+        if serde_json::to_value(&*entry).ok() != serde_json::to_value(&self.original).ok() {
+            return Err("This connection changed elsewhere. Reopen it before saving.".into());
+        }
+        *entry = self.updated.clone();
+        let contents = serde_json::to_vec_pretty(&file)
+            .map_err(|_| "Could not encode connection configuration")?;
+        let profiles = parse_profiles(
+            std::str::from_utf8(&contents)
+                .map_err(|_| "Could not encode connection configuration")?,
+            |name| std::env::var(name).ok(),
+        )
+        .map_err(str::to_owned)?;
+        let old_password = if let Some(secret) = secret {
+            match secret.get_password() {
+                Ok(value) => Some(value),
+                Err(keyring::Error::NoEntry) => None,
+                Err(_) => return Err(
+                    "Could not read the password from the system keyring. Unlock it and try again"
+                        .into(),
+                ),
+            }
+        } else {
+            None
+        };
+        if let Some(secret) = secret {
+            if self.clear_password {
+                if old_password.is_some() {
+                    secret
+                        .delete_credential()
+                        .map_err(|_| "Could not remove the password from the system keyring")?;
+                }
+            } else {
+                secret.set_password(&self.password).map_err(|_| "Could not save the password in the system keyring. Unlock it and try again")?;
+            }
+        }
+        if let Err(error) = write(&self.path, &contents) {
+            if let Some(secret) = secret {
+                let restored = match old_password {
+                    Some(old) => secret.set_password(&old),
+                    None => secret.delete_credential(),
+                };
+                if restored.is_err() {
+                    return Err(format!(
+                        "{error} The keyring password may need to be restored manually."
+                    ));
+                }
+            }
+            return Err(error);
+        }
+        Ok((profiles, self.original.id))
     }
 }
 
@@ -625,6 +815,156 @@ mod tests {
     }
 
     #[test]
+    fn editing_preserves_identity_other_profiles_and_detects_conflicts() {
+        let dir = std::env::temp_dir().join(format!("dbviewer-test-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("connections.json");
+        let first = ProfileSpec {
+            id: "first".into(),
+            name: "First".into(),
+            tier: ConnectionTier::Local,
+            url: Some("postgresql://reader@localhost/app".into()),
+            url_env: None,
+            tls: TlsPolicy::Disable,
+            password_in_keyring: false,
+        };
+        let mut other = first.clone();
+        other.id = "other".into();
+        append_profile(&path, first).unwrap();
+        let profiles = append_profile(&path, other).unwrap();
+        let mut edit = PreparedProfileEdit::new(
+            &profiles[0],
+            "Renamed".into(),
+            "postgresql://reader@localhost/newdb".into(),
+            String::new(),
+            false,
+            ConnectionTier::Staging,
+            false,
+        )
+        .unwrap();
+        edit.path = path.clone();
+        let mut stale = PreparedProfileEdit::new(
+            &profiles[0],
+            "Stale".into(),
+            "postgresql://reader@localhost/app".into(),
+            String::new(),
+            false,
+            ConnectionTier::Local,
+            true,
+        )
+        .unwrap();
+        stale.path = path.clone();
+        let (updated, id) = edit.save().unwrap();
+        assert_eq!(id, "first");
+        assert_eq!(updated[0].name(), "Renamed");
+        assert_eq!(updated[0].tier(), ConnectionTier::Staging);
+        assert_eq!(updated[1].id(), "other");
+        let saved = std::fs::read(&path).unwrap();
+        assert!(matches!(stale.save(), Err(error) if error.contains("changed elsewhere")));
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn editing_environment_profile_keeps_its_url_source() {
+        let profile = parse_profiles(r#"{"version":1,"connections":[{"id":"env","name":"Env","tier":"local","url_env":"DATABASE_URL"}]}"#, |_| None).unwrap().remove(0);
+        let edit = PreparedProfileEdit::new(
+            &profile,
+            "Changed".into(),
+            "OTHER_URL".into(),
+            String::new(),
+            false,
+            ConnectionTier::Local,
+            false,
+        )
+        .unwrap();
+        assert_eq!(edit.updated.url_env.as_deref(), Some("OTHER_URL"));
+        assert!(edit.updated.url.is_none());
+        assert!(
+            PreparedProfileEdit::new(
+                &profile,
+                "Changed".into(),
+                "OTHER_URL".into(),
+                "secret".into(),
+                false,
+                ConnectionTier::Local,
+                false
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn editing_replaces_and_removes_keyring_password_without_storing_it_in_the_file() {
+        let dir = std::env::temp_dir().join(format!("dbviewer-test-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("connections.json");
+        let spec = ProfileSpec {
+            id: "profile".into(),
+            name: "Profile".into(),
+            tier: ConnectionTier::Local,
+            url: Some("postgresql://reader@localhost/app".into()),
+            url_env: None,
+            tls: TlsPolicy::Disable,
+            password_in_keyring: true,
+        };
+        let profiles = append_profile(&path, spec).unwrap();
+        let key =
+            keyring::Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default()));
+        key.set_password("old-secret").unwrap();
+        let mut failing = PreparedProfileEdit::new(
+            &profiles[0],
+            "Profile".into(),
+            "postgresql://reader@localhost/app".into(),
+            "new-secret".into(),
+            false,
+            ConnectionTier::Local,
+            true,
+        )
+        .unwrap();
+        failing.path = path.clone();
+        let original_file = std::fs::read(&path).unwrap();
+        assert!(
+            failing
+                .save_with_writer(Some(&key), |_, _| Err("write failed".into()))
+                .is_err()
+        );
+        assert_eq!(key.get_password().unwrap(), "old-secret");
+        assert_eq!(std::fs::read(&path).unwrap(), original_file);
+        let mut edit = PreparedProfileEdit::new(
+            &profiles[0],
+            "Profile".into(),
+            "postgresql://reader@localhost/app".into(),
+            "new-secret".into(),
+            false,
+            ConnectionTier::Local,
+            true,
+        )
+        .unwrap();
+        edit.path = path.clone();
+        let (profiles, _) = edit.save_with_entry(Some(&key)).unwrap();
+        assert_eq!(key.get_password().unwrap(), "new-secret");
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("new-secret")
+        );
+        let mut edit = PreparedProfileEdit::new(
+            &profiles[0],
+            "Profile".into(),
+            "postgresql://reader@localhost/app".into(),
+            String::new(),
+            true,
+            ConnectionTier::Local,
+            true,
+        )
+        .unwrap();
+        edit.path = path.clone();
+        let (profiles, _) = edit.save_with_entry(Some(&key)).unwrap();
+        assert!(!profiles[0].has_saved_password());
+        assert!(matches!(key.get_password(), Err(keyring::Error::NoEntry)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn saved_urls_cannot_contain_credentials_or_query_parameters() {
         assert!(is_safe_saved_url("postgresql://reader@db.example.test/app"));
         for value in [
@@ -769,6 +1109,7 @@ mod tests {
             name: "Unavailable".into(),
             tier: ConnectionTier::Local,
             connection: None,
+            spec: None,
         };
         let profiles = vec![first, second, unavailable];
         assert_eq!(

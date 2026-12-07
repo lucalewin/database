@@ -19,7 +19,7 @@ pub fn topbar(
 ) -> impl IntoElement {
     let explorer = state.read(cx);
     let connection_id = explorer.active_connection_id().map(str::to_owned);
-    let connection_menu = connection_menu(state);
+    let connection_menu = connection_menu(state, workspace);
     let connection_picker = connection_picker(state, cx);
     let database_state = state.downgrade();
     let database_connection_id = connection_id.clone();
@@ -92,8 +92,9 @@ pub fn topbar(
         )
 }
 
-fn connection_menu(state: &Entity<Session>) -> impl IntoElement {
+fn connection_menu(state: &Entity<Session>, workspace: &Entity<Workspace>) -> impl IntoElement {
     let state = state.clone();
+    let workspace = workspace.downgrade();
     Button::new("connection-menu")
         .ghost()
         .small()
@@ -102,7 +103,14 @@ fn connection_menu(state: &Entity<Session>) -> impl IntoElement {
         .tooltip("Connections")
         .dropdown_menu(move |menu, _, _| {
             let state = state.clone();
+            let overview = workspace.clone();
             menu.item(
+                PopupMenuItem::new("Manage connections…").on_click(move |_, window, cx| {
+                    let _ =
+                        overview.update(cx, |workspace, cx| workspace.open_connections(window, cx));
+                }),
+            )
+            .item(
                 PopupMenuItem::new("New connection…").on_click(move |_, window, cx| {
                     open_connection_dialog(state.clone(), window, cx)
                 }),
