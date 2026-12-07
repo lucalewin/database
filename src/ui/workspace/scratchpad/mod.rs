@@ -29,12 +29,20 @@ use crate::ui::workspace::table::WorkspaceTableDelegate;
 use autocomplete::{SqlCompletionCatalog, SqlCompletionProvider};
 
 mod autocomplete;
+mod statement;
 
-actions!(scratchpad, [RunSql, ShowSqlCompletions]);
+actions!(scratchpad, [RunSql, RunAllSql, ShowSqlCompletions]);
+
+#[derive(Clone, Copy)]
+enum RunMode {
+    Statement,
+    All,
+}
 
 pub(crate) fn init_scratchpad(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-enter", RunSql, Some("SqlScratchpad")),
+        KeyBinding::new("ctrl-shift-enter", RunAllSql, Some("SqlScratchpad")),
         KeyBinding::new("ctrl-space", ShowSqlCompletions, Some("SqlScratchpad")),
     ]);
 }
@@ -51,8 +59,10 @@ pub(crate) struct SqlScratchpad {
     runtime: Handle,
     running: bool,
     result_scope: Option<String>,
+    result_run: Option<&'static str>,
     result: Option<QueryOutput>,
     result_error: Option<String>,
+    run_error: Option<String>,
     selected_statement: usize,
     table: Option<Entity<TableState<WorkspaceTableDelegate>>>,
     _explorer_subscription: Subscription,
@@ -101,8 +111,10 @@ impl SqlScratchpad {
             runtime,
             running: false,
             result_scope: None,
+            result_run: None,
             result: None,
             result_error: None,
+            run_error: None,
             selected_statement: 0,
             table: None,
             _explorer_subscription: explorer_subscription,
@@ -136,10 +148,11 @@ impl SqlScratchpad {
         cx.notify();
     }
 
-    fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn run(&mut self, mode: RunMode, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.explorer.read(cx);
-        let sql = self.editor.read(cx).value().to_string();
-        if self.running || sql.trim().is_empty() {
+        let editor = self.editor.read(cx);
+        let document = editor.value();
+        if self.running || document.trim().is_empty() {
             return;
         }
         let Some(connection) = state.query_connection() else {
@@ -149,11 +162,37 @@ impl SqlScratchpad {
             return;
         };
         let schema = state.schema().to_owned();
+        let (sql, result_run) = match mode {
+            RunMode::All => (document.to_string(), "All statements"),
+            RunMode::Statement => {
+                let selection = editor.selected_range();
+                let result_run = if selection.is_empty() {
+                    "Statement"
+                } else {
+                    "Selection"
+                };
+                let range = match statement::statement_or_selection(
+                    &document,
+                    selection,
+                    editor.cursor(),
+                ) {
+                    Ok(Some(range)) => range,
+                    Ok(None) => {
+                        self.run_error = Some("No statement at the cursor.".into());
+                        cx.notify();
+                        return;
+                    }
+                    Err(error) => {
+                        self.run_error = Some(error.into());
+                        cx.notify();
+                        return;
+                    }
+                };
+                (document[range].to_owned(), result_run)
+            }
+        };
         self.running = true;
-        self.result_scope = Some(scope);
-        self.result = None;
-        self.result_error = None;
-        self.table = None;
+        self.run_error = None;
         cx.notify();
         let started = Instant::now();
         let task = self.runtime.spawn(async move {
@@ -169,12 +208,17 @@ impl SqlScratchpad {
                     session.record_request(RequestKind::Sql, started, finished, cx)
                 });
                 this.running = false;
+                this.result_scope = Some(scope);
+                this.result_run = Some(result_run);
                 match result {
                     Ok(result) => {
+                        this.result_error = None;
                         this.result = Some(result);
                         this.select_statement(0, window, cx);
                     }
                     Err(error) => {
+                        this.result = None;
+                        this.table = None;
                         this.result_error = Some(format!("Query failed: {error}"));
                         cx.notify();
                     }
@@ -309,6 +353,7 @@ impl Panel for SqlScratchpad {
 impl Render for SqlScratchpad {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.explorer.read(cx);
+        let has_selection = !self.editor.read(cx).selected_range().is_empty();
         let production = state.active_connection_tier() == Some(ConnectionTier::Production);
         let disabled = self.running
             || state.query_connection().is_none()
@@ -325,10 +370,8 @@ impl Render for SqlScratchpad {
         } else {
             "SQL can change data"
         };
-        let show_status = self.running
-            || production
-            || state.loading()
-            || state.active_connection_tier().is_none();
+        let show_status = production || state.loading() || state.active_connection_tier().is_none();
+        let inline_status = self.run_error.as_deref().unwrap_or(status);
         let min_height = window.rem_size() * 8.;
         let count = self
             .result
@@ -376,7 +419,8 @@ impl Render for SqlScratchpad {
             ""
         };
         div().key_context("SqlScratchpad")
-            .on_action(cx.listener(|this, _: &RunSql, window, cx| this.run(window, cx)))
+            .on_action(cx.listener(|this, _: &RunSql, window, cx| this.run(RunMode::Statement, window, cx)))
+            .on_action(cx.listener(|this, _: &RunAllSql, window, cx| this.run(RunMode::All, window, cx)))
             .on_action(cx.listener(|this, _: &ShowSqlCompletions, window, cx| {
                 this.editor
                     .update(cx, |editor, cx| editor.show_completions(window, cx));
@@ -389,11 +433,16 @@ impl Render for SqlScratchpad {
                             .child(div().flex().flex_col().min_w_0().flex_1()
                                 .child(div().text_sm().child("Query"))
                                 .child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(target)))
-                            .when(!show_status, |bar| bar.child(div().text_xs().text_color(cx.theme().muted_foreground).child(status)))
+                            .when(!show_status, |bar| bar.child(div().min_w_0().text_xs()
+                                .text_color(if self.run_error.is_some() { cx.theme().danger } else { cx.theme().muted_foreground })
+                                .truncate().child(inline_status.to_owned())))
                             .child(Button::new("run-sql").small().primary().icon(IconName::Play)
-                                .label(if self.running { "Running…" } else { "Run SQL" })
-                                .tooltip("Run SQL (Ctrl+Enter)")
-                                .disabled(disabled).on_click(cx.listener(|this, _, window, cx| this.run(window, cx)))))
+                                .label(if has_selection { "Run selection" } else { "Run statement" })
+                                .tooltip("Run selection or statement at cursor (Ctrl+Enter)")
+                                .disabled(disabled).on_click(cx.listener(|this, _, window, cx| this.run(RunMode::Statement, window, cx))))
+                            .child(Button::new("run-all-sql").small().ghost().label("Run all")
+                                .tooltip("Run all statements in order (Ctrl+Shift+Enter)")
+                                .disabled(disabled).on_click(cx.listener(|this, _, window, cx| this.run(RunMode::All, window, cx)))))
                         .when(show_status, |panel| panel.child(div().px_3().pb_2().text_xs().text_color(cx.theme().muted_foreground).child(status)))
                         .child(div().flex_1().min_h_0().min_w_0().child(Editor::new(&self.editor)
                             .appearance(false).bordered(false).rounded_none().h_full()
@@ -402,17 +451,19 @@ impl Render for SqlScratchpad {
                 .child(resizable_panel().size_range(min_height..gpui_kit::Pixels::MAX).child(
                     div().size_full().flex().flex_col().min_h_0().min_w_0()
                         .child(div().px_3().py_2().text_sm()
-                            .child(div().flex().items_center().gap_2().child("Results")
+                            .child(div().flex().items_center().min_h_6().gap_2().child("Results")
+                                .when(self.running && (self.result.is_some() || self.result_error.is_some()), |bar| bar.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Updating…")))
+                                .when_some(self.result_run, |bar, run| bar.child(div().text_xs().text_color(cx.theme().muted_foreground).child(run)))
                                 .when_some(summary, |bar, summary| bar.child(div().text_xs().text_color(cx.theme().muted_foreground).child(summary)))
                                 .when(truncated, |bar| bar.child(div().id("result-truncated").text_xs().text_color(cx.theme().warning)
                                     .tooltip(|_, cx| cx.new(|_| Tooltip::new("Display limits: 500 rows, 256 KiB total, 2 KiB per value, 512 columns, or 500 statements. SQL execution is not limited.")).into())
                                     .child("Display limited")))
-                                .child(div().flex_1())
+                                .child(div().flex_1().min_w_0().text_xs().text_color(cx.theme().muted_foreground).truncate()
+                                    .when_some(self.result_scope.as_ref(), |scope_label, scope| scope_label.child(format!("Executed on {scope}"))))
                                 .when(count > 1, |bar| bar
                                     .child(Button::new("previous-result").small().ghost().icon(IconName::ChevronLeft).accessibility_label("Previous statement result").tooltip("Previous statement result").disabled(self.selected_statement == 0).on_click(cx.listener(|this, _, window, cx| this.select_statement(this.selected_statement.saturating_sub(1), window, cx))))
                                     .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("Statement {} of {count}", self.selected_statement + 1)))
                                     .child(Button::new("next-result").small().ghost().icon(IconName::ChevronRight).accessibility_label("Next statement result").tooltip("Next statement result").disabled(self.selected_statement + 1 >= count).on_click(cx.listener(|this, _, window, cx| this.select_statement(this.selected_statement + 1, window, cx))))))
-                            .when_some(self.result_scope.as_ref(), |bar, scope| bar.child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(format!("Executed on {scope}"))))
                             .when_some(error, |bar, error| bar.child(div().text_color(cx.theme().danger).child(format!("{error} Earlier statements may already have committed.")))))
                         .when(self.table.is_none(), |panel| panel.child(div().flex_1().flex().items_center().justify_center().px_3().py_2().text_sm().text_color(cx.theme().muted_foreground).child(empty)))
                         .when_some(self.table.clone(), |panel, table| panel.child(
