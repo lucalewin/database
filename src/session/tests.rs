@@ -65,6 +65,27 @@ fn empty_state(profiles_loading: bool) -> Session {
 }
 
 #[tokio::test]
+async fn endpoint_uses_the_committed_connection_snapshot() {
+    let mut state = empty_state(false);
+    assert_eq!(state.active_connection_endpoint(), None);
+    state.metadata = Some(metadata(ConnectionTier::Local, "main", "public"));
+    assert_eq!(
+        state.active_connection_endpoint(),
+        Some(("127.0.0.1", 5432))
+    );
+    let remote = ConnectionConfig::remote(
+        ConnectionTier::Staging,
+        "postgresql://reader:secret@db.example.test:35432/main",
+    )
+    .unwrap();
+    state.metadata = Some(metadata_for_connection(remote, "main", "public"));
+    assert_eq!(
+        state.active_connection_endpoint(),
+        Some(("db.example.test", 35432))
+    );
+}
+
+#[tokio::test]
 async fn time_dimensions_are_scoped_to_the_active_database_and_schema() {
     use crate::database::driver::TimeDimension;
     let mut state = empty_state(false);

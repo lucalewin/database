@@ -119,6 +119,10 @@ impl ConnectionConfig {
         self.tier
     }
 
+    pub(crate) fn endpoint(&self) -> (&str, u16) {
+        (self.options.get_host(), self.options.get_port())
+    }
+
     pub(crate) fn database(&self) -> &str {
         self.options
             .get_database()

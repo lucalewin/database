@@ -3,9 +3,11 @@ use crate::ui::connections::quality::ConnectionQuality;
 use std::time::Duration;
 
 use gpui_kit::{
-    InteractiveElement as _, IntoElement, ParentElement as _, Role,
+    AppContext as _, InteractiveElement as _, IntoElement, ParentElement as _, Role,
     StatefulInteractiveElement as _, Styled as _,
-    component::{Sizable as _, spinner::Spinner, status_bar::StatusBar, tag::Tag},
+    component::{
+        Sizable as _, spinner::Spinner, status_bar::StatusBar, tag::Tag, tooltip::Tooltip,
+    },
     div,
     prelude::FluentBuilder as _,
 };
@@ -14,6 +16,7 @@ pub fn status_bar(
     metadata_loading: bool,
     table_loading: Option<String>,
     connection_tier: Option<ConnectionTier>,
+    connection_endpoint: Option<(String, u16)>,
     quality: ConnectionQuality,
     latest_request: Option<RequestTiming>,
 ) -> impl IntoElement {
@@ -22,6 +25,18 @@ pub fn status_bar(
         .h_7()
         .flex_shrink_0()
         .when_some(connection_tier, |bar, tier| bar.left(tier_badge(tier)))
+        .when_some(connection_endpoint, |bar, (host, port)| {
+            let endpoint = format_endpoint(&host, port);
+            let tooltip = format!("Connection: {endpoint}");
+            bar.left(
+                div()
+                    .id("connection-endpoint")
+                    .min_w_0()
+                    .truncate()
+                    .tooltip(move |_, cx| cx.new(|_| Tooltip::new(tooltip.clone())).into())
+                    .child(endpoint),
+            )
+        })
         .left(
             div()
                 .id("connection-quality")
@@ -59,6 +74,14 @@ pub fn status_bar(
         })
 }
 
+fn format_endpoint(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 fn format_duration(duration: Duration) -> String {
     if duration < Duration::from_millis(1) {
         "<1 ms".into()
@@ -91,8 +114,15 @@ fn loading_message(metadata_loading: bool, table_loading: Option<&str>) -> Optio
 
 #[cfg(test)]
 mod tests {
-    use crate::ui::shell::status_bar::{format_duration, loading_message};
+    use crate::ui::shell::status_bar::{format_duration, format_endpoint, loading_message};
     use std::time::Duration;
+
+    #[test]
+    fn formats_connection_endpoints() {
+        assert_eq!(format_endpoint("localhost", 35432), "localhost:35432");
+        assert_eq!(format_endpoint("::1", 5432), "[::1]:5432");
+        assert_eq!(format_endpoint("[::1]", 5432), "[::1]:5432");
+    }
 
     #[test]
     fn formats_request_durations() {

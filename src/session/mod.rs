@@ -245,6 +245,12 @@ impl Session {
             .map(|metadata| metadata.connection.name())
     }
 
+    pub(crate) fn active_connection_endpoint(&self) -> Option<(&str, u16)> {
+        self.metadata
+            .as_ref()
+            .map(|metadata| metadata.connection.endpoint())
+    }
+
     fn connection_config(&self, id: &str) -> Option<&ConnectionConfig> {
         self.profiles
             .iter()

@@ -166,6 +166,9 @@ impl Render for ViewerWorkspace {
         let metadata_loading = explorer.loading();
         let latest_request = explorer.latest_request();
         let connection_tier = explorer.active_connection_tier();
+        let connection_endpoint = explorer
+            .active_connection_endpoint()
+            .map(|(host, port)| (host.to_owned(), port));
         let table_loading = self.workspace.read(cx).loading_table(cx);
         let center_empty = self.workspace.read(cx).is_center_empty(cx);
         let left_dock_open = self.dock_area.read(cx).is_dock_open(DockPlacement::Left);
@@ -240,6 +243,7 @@ impl Render for ViewerWorkspace {
                 metadata_loading,
                 table_loading,
                 connection_tier,
+                connection_endpoint,
                 self.connection_monitor.read(cx).quality(),
                 latest_request,
             ))
