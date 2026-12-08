@@ -191,6 +191,7 @@ mod tests {
             vec![EditColumn {
                 name: "sensors".into(),
                 editable: true,
+                has_default: false,
             }],
             vec![
                 EditRow {
@@ -258,10 +259,12 @@ mod tests {
                 EditColumn {
                     name: "a".into(),
                     editable: true,
+                    has_default: false,
                 },
                 EditColumn {
                     name: "b".into(),
                     editable: false,
+                    has_default: false,
                 },
             ],
             vec![

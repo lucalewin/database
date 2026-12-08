@@ -94,6 +94,7 @@ pub(crate) struct PreviewSort {
 pub(crate) struct EditColumn {
     pub(crate) name: String,
     pub(crate) editable: bool,
+    pub(crate) has_default: bool,
 }
 
 #[derive(Clone)]
@@ -244,6 +245,7 @@ mod row_tests {
             vec![EditColumn {
                 name: "value".into(),
                 editable: true,
+                has_default: false,
             }],
             vec![EditRow {
                 originals: vec![Some("original".into())],

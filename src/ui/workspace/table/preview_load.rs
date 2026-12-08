@@ -294,7 +294,6 @@ impl TableTab {
                         this.edits.outcome_unknown = false;
                         this.preview_connection_id = Some(connection_id);
                         this.target = target;
-                        this.row_count = preview.rows.len();
                         this.column_count = preview.columns.len();
                         let mut columns = columns_for_preview(&preview, window, cx);
                         for column in &mut columns {

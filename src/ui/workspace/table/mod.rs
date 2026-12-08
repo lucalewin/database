@@ -11,6 +11,7 @@ use gpui_kit::component::{
     dock::{BasePanel, DockArea, Panel, PanelEvent, PanelId, TabGroup},
     input::{InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
+    popover::Popover,
     scroll::Scrollbar,
     table::{DataTable, TableSelection, TableState},
 };
@@ -57,7 +58,6 @@ pub(crate) struct TableTab {
     request: PreviewRequest,
     page_cursors: BTreeMap<u64, PreviewCursor>,
     stable_order: bool,
-    row_count: usize,
     has_more: bool,
     column_count: usize,
     error: Option<String>,
@@ -134,7 +134,6 @@ impl TableTab {
             request: PreviewRequest::default(),
             page_cursors: BTreeMap::new(),
             stable_order: true,
-            row_count: 0,
             has_more: false,
             column_count: 0,
             error: None,
@@ -307,7 +306,7 @@ impl Panel for TableTab {
 impl Render for TableTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let table = self.table.clone();
-        let (editable, row_available, can_add, changes, change_count) = table
+        let (editable, row_available, can_add, changes, change_count, row_count) = table
             .as_ref()
             .map(|table| {
                 let state = table.read(cx);
@@ -326,13 +325,12 @@ impl Render for TableTab {
                         })
                     });
                 let can_add = delegate.edit_snapshot.is_some();
-                let row_available = match state.selection() {
-                    gpui_kit::component::table::TableSelection::Cell(row, _)
-                    | gpui_kit::component::table::TableSelection::Row(row) => {
-                        row < delegate.rows.len() && !delegate.edits.deleted.contains(&row)
-                    }
-                    _ => false,
-                };
+                let row_available = delegate
+                    .selected_rows(state.selection())
+                    .is_some_and(|rows| {
+                        rows.into_iter()
+                            .any(|row| !delegate.edits.deleted.contains(&row))
+                    });
                 let mut changes = delegate
                     .edit_snapshot
                     .as_ref()
@@ -377,6 +375,7 @@ impl Render for TableTab {
                     can_add,
                     changes,
                     delegate.edits.len(),
+                    delegate.rows.len(),
                 )
             })
             .unwrap_or_default();
@@ -579,14 +578,17 @@ impl Render for TableTab {
                     )
                     .child(div().flex_1())
                     .child(Button::new("add-row").small().ghost().label("Add row").disabled(!can_add || self.edits.editing.is_some() || self.edits.applying || self.edits.outcome_unknown || self.preview_load.target.is_some()).on_click(cx.listener(|this, _, _, cx| this.add_row(false, cx))))
-                    .child(Button::new("duplicate-row").small().ghost().label("Duplicate row").tooltip("Duplicate selected row (Ctrl+D)").disabled(!can_add || !row_available || self.edits.editing.is_some() || self.edits.applying || self.edits.outcome_unknown || self.preview_load.target.is_some()).on_click(cx.listener(|this, _, _, cx| this.add_row(true, cx))))
-                    .child(Button::new("remove-row").small().ghost().label("Delete row").disabled(!can_add || !row_available || self.edits.editing.is_some() || self.edits.applying || self.edits.outcome_unknown || self.preview_load.target.is_some()).on_click(cx.listener(|this, _, _, cx| this.remove_row(cx))))
+                    .child(Button::new("duplicate-row").small().ghost().label("Duplicate rows").tooltip("Duplicate selected rows (Ctrl+D)").disabled(!can_add || !row_available || self.edits.editing.is_some() || self.edits.applying || self.edits.outcome_unknown || self.preview_load.target.is_some()).on_click(cx.listener(|this, _, _, cx| this.add_row(true, cx))))
+                    .child(Button::new("remove-row").small().ghost().label("Delete rows").disabled(!can_add || !row_available || self.edits.editing.is_some() || self.edits.applying || self.edits.outcome_unknown || self.preview_load.target.is_some()).on_click(cx.listener(|this, _, _, cx| this.remove_row(cx))))
                     .when(change_count > 0 || self.edits.editing.is_some(), |bar| {
                         bar.child(
-                            div()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!("{change_count} staged")),
+                            Popover::new("staged-changes")
+                                .trigger(Button::new("review-staged-changes").small().ghost().label(format!("{change_count} staged")).tooltip("Review staged changes"))
+                                .content(move |_, _, _| {
+                                    div().id("staged-changes-list").w_96().max_h_64().overflow_y_scroll().text_sm()
+                                        .child("Staged changes (not yet applied)")
+                                        .children(changes.iter().cloned().map(|change| div().child(change)))
+                                }),
                         )
                         .child(
                             Button::new("apply-edits")
@@ -666,29 +668,6 @@ impl Render for TableTab {
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child("No stable ordering available; row order may change between pages."),
-                )
-            })
-            .when(!changes.is_empty(), |this| {
-                this.child(
-                    div()
-                        .id("staged-changes")
-                        .px_3()
-                        .py_1()
-                        .max_h_24()
-                        .overflow_y_scroll()
-                        .text_sm()
-                        .child("Staged changes (not yet applied)")
-                        .children(changes.into_iter().map(|change| div().child(change))),
-                )
-            })
-            .when_some(self.error.clone(), |this, error| {
-                this.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .text_sm()
-                        .text_color(cx.theme().danger)
-                        .child(error),
                 )
             })
             .when_some(table, |this, table| {
@@ -798,7 +777,7 @@ impl Render for TableTab {
                                 }
                             })
                             .w_full()
-                            .h(table_height(self.row_count))
+                            .h(table_height(row_count))
                             .max_h_full()
                             .min_h_0()
                             .font_family("JetBrains Mono")
@@ -877,6 +856,16 @@ impl Render for TableTab {
                             })
                             .child(workspace_data_table(&table, "Table preview")),
                     ),
+                )
+            })
+            .when_some(self.error.clone(), |this, error| {
+                this.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(error),
                 )
             })
     }

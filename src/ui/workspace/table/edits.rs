@@ -1,4 +1,4 @@
-use gpui_kit::component::{WindowExt as _, notification::Notification, table::TableSelection};
+use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::{App, Context, Focusable as _, Window};
 use std::time::Instant;
 
@@ -167,40 +167,22 @@ impl TableTab {
             return;
         };
         table.update(cx, |table, cx| {
-            let selected = match table.selection() {
-                TableSelection::Cell(row, _) | TableSelection::Row(row) => Some(row),
-                _ => None,
-            };
+            let selection = table.selection();
             let delegate = table.delegate_mut();
-            let Some(snapshot) = &delegate.edit_snapshot else {
-                return;
-            };
-            let values = if duplicate {
-                let Some(row) = selected.filter(|row| {
-                    *row < delegate.rows.len() && !delegate.edits.deleted.contains(row)
-                }) else {
+            let new_row = if duplicate {
+                let Some(row) = delegate.duplicate_selected_rows(selection) else {
                     return;
                 };
-                snapshot
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .map(|(col, column)| {
-                        if column.editable {
-                            Some(delegate.edit_value_at(row, col).map(str::to_owned))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect::<Vec<_>>()
+                row
             } else {
-                vec![None; snapshot.columns.len()]
+                let Some(snapshot) = &delegate.edit_snapshot else {
+                    return;
+                };
+                let values = vec![None; snapshot.columns.len()];
+                delegate.rows.push(vec![None; snapshot.columns.len()]);
+                delegate.edits.add_row(values);
+                delegate.rows.len() - 1
             };
-            delegate
-                .rows
-                .push(values.iter().map(|value| value.clone().flatten()).collect());
-            delegate.edits.add_row(values);
-            let new_row = delegate.rows.len() - 1;
             if !delegate.columns.is_empty() {
                 table.set_selected_cell(new_row, 1, cx);
                 table.scroll_to_row(new_row, cx);
@@ -223,21 +205,8 @@ impl TableTab {
             return;
         };
         table.update(cx, |table, cx| {
-            let row = match table.selection() {
-                TableSelection::Cell(row, _) | TableSelection::Row(row) => row,
-                _ => return,
-            };
-            let delegate = table.delegate_mut();
-            let Some(snapshot) = &delegate.edit_snapshot else {
-                return;
-            };
-            let original_count = snapshot.rows.len();
-            if row >= delegate.rows.len() {
-                return;
-            }
-            delegate.edits.remove_row(row, original_count);
-            if row >= original_count {
-                delegate.rows.remove(row);
+            let selection = table.selection();
+            if table.delegate_mut().delete_selected_rows(selection) {
                 table.clear_selection(cx);
             }
             cx.notify();

@@ -19,6 +19,7 @@ pub(crate) struct PreviewColumn {
     pub(crate) type_schema: String,
     pub(crate) type_name: String,
     pub(crate) writable: bool,
+    pub(crate) has_default: bool,
     pub(crate) primary_key: bool,
 }
 
@@ -61,6 +62,7 @@ impl PreviewMetadata {
                 Ok(EditColumn {
                     name: column.name.clone(),
                     editable_type,
+                    has_default: column.has_default,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -97,9 +99,9 @@ mod tests {
             "matches_relation": true,
             "relation_kind": "r",
             "columns": [
-                {"name":"id", "type_schema":"pg_catalog", "type_name":"int4", "writable":true, "primary_key":true},
-                {"name":"generated", "type_schema":"some schema", "type_name":"a\"b", "writable":false, "primary_key":false},
-                {"name":"custom", "type_schema":"some schema", "type_name":"a\"b", "writable":true, "primary_key":false}
+                {"name":"id", "type_schema":"pg_catalog", "type_name":"int4", "writable":true, "has_default":true, "primary_key":true},
+                {"name":"generated", "type_schema":"some schema", "type_name":"a\"b", "writable":false, "has_default":false, "primary_key":false},
+                {"name":"custom", "type_schema":"some schema", "type_name":"a\"b", "writable":true, "has_default":false, "primary_key":false}
             ],
             "cursor_columns": [{"name":"id", "type_schema":"pg_catalog", "type_name":"int4"}],
             "postgis_schema": null
@@ -110,6 +112,8 @@ mod tests {
             columns[0].editable_type.as_deref(),
             Some("\"pg_catalog\".\"int4\"")
         );
+        assert!(columns[0].has_default);
+        assert!(!columns[2].has_default);
         assert_eq!(columns[1].editable_type, None);
         assert_eq!(
             columns[2].editable_type.as_deref(),

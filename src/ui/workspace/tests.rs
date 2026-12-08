@@ -372,3 +372,128 @@ fn row_numbers_are_preview_positions_and_do_not_collide_with_column_keys() {
     assert!(empty.rows.is_empty());
     assert_eq!(empty.column_at(0).name.as_ref(), "#");
 }
+
+#[test]
+fn deleting_a_reversed_selection_stages_originals_and_removes_new_rows() {
+    use crate::database::table::{EditColumn, EditRow, EditSnapshot};
+
+    let snapshot = EditSnapshot::new(
+        vec![EditColumn {
+            name: "value".into(),
+            editable: true,
+            has_default: false,
+        }],
+        vec![
+            EditRow {
+                originals: vec![Some("original".into())]
+            };
+            3
+        ],
+        (),
+    );
+    let mut delegate = WorkspaceTableDelegate::new(
+        TablePreview {
+            columns: vec!["value".into()],
+            rows: vec![vec![Some("original".into())]; 5],
+        },
+        vec![Column::new("value", "value")],
+        px(56.),
+    );
+    delegate.edit_snapshot = Some(snapshot.clone());
+    delegate.edits.add_row(vec![Some(Some("new one".into()))]);
+    delegate.edits.add_row(vec![Some(Some("new two".into()))]);
+    assert!(delegate.edits.stage(&snapshot, 1, 0, Some("edited".into())));
+    delegate.begin_selection((4, 1), false);
+    delegate.extend_selection((1, 1));
+    assert!(delegate.delete_selected_rows(TableSelection::Cell(1, 1)));
+    assert_eq!(delegate.rows.len(), 3);
+    assert!(delegate.edits.inserted.is_empty());
+    assert_eq!(
+        delegate.edits.deleted.iter().copied().collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert!(delegate.edits.get(1, 0).is_none());
+    assert_eq!(delegate.cell_label_at(1, 0), "Row 2 · staged for deletion");
+    assert_eq!(delegate.selected_rows(TableSelection::Column(1)), None);
+}
+
+#[test]
+fn duplicating_a_range_preserves_order_and_uses_server_defaults() {
+    use crate::database::table::{EditColumn, EditRow, EditSnapshot};
+
+    let snapshot = EditSnapshot::new(
+        vec![
+            EditColumn {
+                name: "id".into(),
+                editable: true,
+                has_default: true,
+            },
+            EditColumn {
+                name: "value".into(),
+                editable: true,
+                has_default: false,
+            },
+            EditColumn {
+                name: "generated".into(),
+                editable: false,
+                has_default: true,
+            },
+        ],
+        vec![
+            EditRow {
+                originals: vec![Some("id1".into()), Some("one".into()), None],
+            },
+            EditRow {
+                originals: vec![Some("id2".into()), Some("two".into()), None],
+            },
+        ],
+        (),
+    );
+    let mut delegate = WorkspaceTableDelegate::new(
+        TablePreview {
+            columns: vec!["id".into(), "value".into(), "generated".into()],
+            rows: vec![
+                vec![
+                    Some("id1".into()),
+                    Some("one".into()),
+                    Some("computed".into()),
+                ],
+                vec![
+                    Some("id2".into()),
+                    Some("two".into()),
+                    Some("computed".into()),
+                ],
+            ],
+        },
+        vec![
+            Column::new("id", "id"),
+            Column::new("value", "value"),
+            Column::new("generated", "generated"),
+        ],
+        px(56.),
+    );
+    delegate.edit_snapshot = Some(snapshot.clone());
+    assert!(delegate.edits.stage(&snapshot, 1, 1, Some("edited".into())));
+    delegate.begin_selection((1, 2), false);
+    delegate.extend_selection((0, 2));
+    assert_eq!(
+        delegate.duplicate_selected_rows(TableSelection::Cell(0, 2)),
+        Some(2)
+    );
+    assert_eq!(
+        delegate.edits.inserted,
+        vec![
+            vec![None, Some(Some("one".into())), None],
+            vec![None, Some(Some("edited".into())), None],
+        ]
+    );
+    assert_eq!(delegate.cell_text_at(2, 1), "DEFAULT");
+    delegate.edits.deleted.insert(0);
+    delegate.begin_selection((0, 2), false);
+    delegate.extend_selection((1, 2));
+    assert_eq!(
+        delegate.duplicate_selected_rows(TableSelection::Cell(1, 2)),
+        Some(4)
+    );
+    assert_eq!(delegate.edits.inserted[2][1], Some(Some("edited".into())));
+}

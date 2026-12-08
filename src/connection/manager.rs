@@ -332,6 +332,7 @@ mod tests {
                     vec![crate::database::table::EditColumn {
                         name: "value".into(),
                         editable: true,
+                        has_default: false,
                     }],
                     vec![crate::database::table::EditRow {
                         originals: vec![Some("old".into())],

@@ -154,6 +154,73 @@ impl WorkspaceTableDelegate {
         Some(range)
     }
 
+    pub(crate) fn selected_rows(
+        &self,
+        selection: TableSelection,
+    ) -> Option<std::ops::RangeInclusive<usize>> {
+        match selection {
+            TableSelection::Cell(..) => {
+                let range = self.selected_range(selection)?;
+                Some(range.anchor.0.min(range.end.0)..=range.anchor.0.max(range.end.0))
+            }
+            TableSelection::Row(row) if row < self.rows.len() => Some(row..=row),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn duplicate_selected_rows(&mut self, selection: TableSelection) -> Option<usize> {
+        let rows = self.selected_rows(selection)?;
+        let snapshot = self.edit_snapshot.as_ref()?;
+        let copies: Vec<_> = rows
+            .filter(|row| !self.edits.deleted.contains(row))
+            .map(|row| {
+                snapshot
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(|(col, column)| {
+                        if !column.editable || column.has_default {
+                            None
+                        } else if row >= snapshot.rows.len() {
+                            self.edits.inserted[row - snapshot.rows.len()][col].clone()
+                        } else {
+                            Some(self.edit_value_at(row, col).map(str::to_owned))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        if copies.is_empty() {
+            return None;
+        }
+        let first = self.rows.len();
+        for values in copies {
+            self.rows
+                .push(values.iter().map(|value| value.clone().flatten()).collect());
+            self.edits.add_row(values);
+        }
+        Some(first)
+    }
+
+    pub(crate) fn delete_selected_rows(&mut self, selection: TableSelection) -> bool {
+        let Some(rows) = self.selected_rows(selection) else {
+            return false;
+        };
+        let Some(snapshot) = &self.edit_snapshot else {
+            return false;
+        };
+        let original_count = snapshot.rows.len();
+        let mut removed_inserted = false;
+        for row in rows.rev() {
+            self.edits.remove_row(row, original_count);
+            if row >= original_count {
+                self.rows.remove(row);
+                removed_inserted = true;
+            }
+        }
+        removed_inserted
+    }
+
     pub(crate) fn column_at(&self, col_ix: usize) -> &Column {
         match col_ix.checked_sub(1) {
             Some(ix) => &self.columns[ix],
@@ -206,7 +273,6 @@ impl WorkspaceTableDelegate {
 
     pub(crate) fn cell_text_at(&self, row_ix: usize, col_ix: usize) -> String {
         match col_ix.checked_sub(1) {
-            None if self.edits.deleted.contains(&row_ix) => "Deleted".into(),
             None => (self.row_offset + row_ix as u64 + 1).to_string(),
             Some(ix) if self.is_default(row_ix, ix) => "DEFAULT".into(),
             Some(ix) => self.value_at(row_ix, ix).unwrap_or("NULL").to_owned(),
@@ -215,6 +281,10 @@ impl WorkspaceTableDelegate {
 
     pub(crate) fn cell_label_at(&self, row_ix: usize, col_ix: usize) -> String {
         match col_ix.checked_sub(1) {
+            None if self.edits.deleted.contains(&row_ix) => format!(
+                "Row {} · staged for deletion",
+                self.row_offset + row_ix as u64 + 1
+            ),
             None => format!("Row {}", self.row_offset + row_ix as u64 + 1),
             Some(ix) if self.is_default(row_ix, ix) => "Database default".into(),
             Some(ix) => self.value_at(row_ix, ix).unwrap_or("SQL NULL").to_owned(),
@@ -356,6 +426,9 @@ impl TableDelegate for WorkspaceTableDelegate {
                 .w_full()
                 .text_right()
                 .text_color(cx.theme().muted_foreground)
+                .when(self.edits.deleted.contains(&row_ix), |row| {
+                    row.bg(cx.theme().muted)
+                })
                 .on_click(cx.listener(move |table, _, _, cx| {
                     cx.stop_propagation();
                     if table.delegate().editing.is_none() {
@@ -429,6 +502,10 @@ impl TableDelegate for WorkspaceTableDelegate {
                     .py(padding.top)
                     .min_w_0()
                     .truncate()
+                    .when(self.edits.deleted.contains(&row_ix), |cell| {
+                        cell.bg(cx.theme().muted)
+                            .text_color(cx.theme().muted_foreground)
+                    })
                     .when(selected, |cell| cell.bg(cx.theme().table_active))
                     .when(staged, |cell| {
                         cell.border_b_1().border_color(cx.theme().primary)

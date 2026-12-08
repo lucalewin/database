@@ -14,6 +14,7 @@ use crate::database::postgres::table_preview::metadata::load_preview_metadata;
 pub(crate) struct EditColumn {
     pub name: String,
     pub editable_type: Option<String>,
+    pub has_default: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +42,7 @@ impl EditSnapshot {
             .map(|column| SharedEditColumn {
                 name: column.name.clone(),
                 editable: column.editable_type.is_some(),
+                has_default: column.has_default,
             })
             .collect();
         let rows = self
@@ -406,6 +408,7 @@ mod tests {
             columns: vec![EditColumn {
                 name: "value".into(),
                 editable_type: Some("\"pg_catalog\".\"text\"".into()),
+                has_default: false,
             }],
             keys: vec!["id".into()],
             rows: vec![EditRow {
@@ -434,10 +437,12 @@ mod tests {
                 EditColumn {
                     name: "value".into(),
                     editable_type: Some("\"pg_catalog\".\"text\"".into()),
+                    has_default: false,
                 },
                 EditColumn {
                     name: "id".into(),
                     editable_type: None,
+                    has_default: false,
                 },
             ],
             keys: vec!["id".into()],
