@@ -83,6 +83,22 @@ pub(crate) struct TimeDimension {
     pub(crate) supports_recent_filter: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HypertableDimension {
+    pub(crate) kind: String,
+    pub(crate) column: String,
+    pub(crate) data_type: String,
+    pub(crate) interval: Option<String>,
+    pub(crate) partitions: Option<i32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HypertableDetails {
+    pub(crate) chunks: Option<i64>,
+    pub(crate) compression_enabled: Option<bool>,
+    pub(crate) dimensions: Option<Vec<HypertableDimension>>,
+}
+
 /// A configured backend capable of opening a connection to a database.
 /// Implementations must not expose credentials in user-facing errors.
 pub(crate) trait DatabaseDriver: Send + Sync {
@@ -105,6 +121,13 @@ pub(crate) trait DatabaseConnection: Send + Sync {
         require_schema: bool,
     ) -> BoxFuture<'_, Result<DatabaseMetadata, String>>;
     fn ping(&self) -> BoxFuture<'_, Result<(), String>>;
+    fn hypertable_details<'a>(
+        &'a self,
+        _schema: &'a str,
+        _table: &'a str,
+    ) -> BoxFuture<'a, Result<HypertableDetails, String>> {
+        Box::pin(async { Err("Hypertable details are not supported for this connection.".into()) })
+    }
     fn execute_sql<'a>(
         &'a self,
         schema: String,

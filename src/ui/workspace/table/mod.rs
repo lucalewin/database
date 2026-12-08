@@ -1,5 +1,6 @@
 pub(crate) mod delegate;
 mod edits;
+mod hypertable_details;
 mod preview_load;
 mod sizing;
 
@@ -37,6 +38,7 @@ pub(crate) use sizing::{PREVIEW_TABLE_SIZE, columns_for_preview, preview_cell_di
 use preview_load::PreviewLoad;
 
 use edits::EditWorkflow;
+use hypertable_details::HypertableDetailsState;
 
 pub(crate) struct TableTab {
     focus_handle: FocusHandle,
@@ -61,6 +63,9 @@ pub(crate) struct TableTab {
     editor: Entity<InputState>,
     _editor_subscription: Subscription,
     preview_connection_id: Option<Uuid>,
+    hypertable_details: Option<HypertableDetailsState>,
+    hypertable_details_revision: u64,
+    hypertable_details_connection: Option<Uuid>,
     edits: EditWorkflow,
     _explorer_subscription: Subscription,
 }
@@ -94,7 +99,19 @@ impl TableTab {
         );
         let explorer_subscription = cx.observe(&session, |this, state, cx| {
             let state = state.read(cx);
-            if this.preview_load.target.as_ref().is_some_and(|target| !target.is_current(state)) {
+            let details_stale = this.hypertable_details_connection.is_some_and(|id| {
+                !this.tab_target.is_current(state)
+                    || state.table_connection(this.tab_target.database.name(), &this.tab_target.schema, &this.tab_target.name)
+                        .is_none_or(|connection| connection.id() != id)
+            });
+            let preview_stale = this.preview_load.target.as_ref().is_some_and(|target| !target.is_current(state));
+            if details_stale {
+                this.hypertable_details = None;
+                this.hypertable_details_connection = None;
+                this.hypertable_details_revision = this.hypertable_details_revision.wrapping_add(1);
+                cx.notify();
+            }
+            if preview_stale {
                 this.cancel_pending();
                 this.error = Some("Preview interrupted because the connection or scope changed. Select the table again to retry.".into());
                 cx.notify();
@@ -123,6 +140,9 @@ impl TableTab {
             editor,
             _editor_subscription: editor_subscription,
             preview_connection_id: None,
+            hypertable_details: None,
+            hypertable_details_revision: 0,
+            hypertable_details_connection: None,
             edits: EditWorkflow::default(),
             _explorer_subscription: explorer_subscription,
         }
@@ -355,6 +375,9 @@ impl Render for TableTab {
             .min_h_0()
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .px_3()
                     .py_1()
                     .text_sm()
@@ -362,8 +385,15 @@ impl Render for TableTab {
                     .child(scope)
                     .when_some(time_dimension.as_ref(), |this, dimension| {
                         this.child(format!(" · Hypertable · {}", dimension.column))
+                            .child(Button::new("hypertable-details")
+                                .small().ghost()
+                                .label(if self.hypertable_details.is_some() { "Hide details" } else { "Details" })
+                                .on_click(cx.listener(|this, _, window, cx| this.toggle_hypertable_details(window, cx))))
                     }),
             )
+            .when_some(self.hypertable_details.as_ref(), |this, details| {
+                this.child(hypertable_details::render_details(details, cx))
+            })
             .child(
                 div()
                     .flex()
@@ -481,7 +511,11 @@ impl Render for TableTab {
                                         "Time range for {}",
                                         dimension.column
                                     ))
-                                    .tooltip("Time range · Refresh updates the end time")
+                                    .tooltip(if dimension.data_type == "timestamp without time zone" {
+                                        "Time range · Timestamps are interpreted as UTC · Refresh updates the end time"
+                                    } else {
+                                        "Time range · Refresh updates the end time"
+                                    })
                                     .disabled(
                                         self.has_pending(cx) || self.preview_load.target.is_some(),
                                     )

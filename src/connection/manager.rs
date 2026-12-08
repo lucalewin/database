@@ -3,7 +3,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::database::{
-    driver::{DatabaseConnection, DatabaseDriver, DatabaseMetadata},
+    driver::{DatabaseConnection, DatabaseDriver, DatabaseMetadata, HypertableDetails},
     query::QueryOutput,
     table::{ApplyError, EditSnapshot, PreviewPage, PreviewRequest, StagedEdits},
 };
@@ -89,6 +89,14 @@ impl ManagedConnection {
 
     pub(crate) async fn ping(&self) -> Result<(), String> {
         self.session.ping().await
+    }
+
+    pub(crate) async fn hypertable_details(
+        &self,
+        schema: &str,
+        table: &str,
+    ) -> Result<HypertableDetails, String> {
+        self.session.hypertable_details(schema, table).await
     }
 
     pub(crate) async fn execute_sql(

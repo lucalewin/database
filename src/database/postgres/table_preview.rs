@@ -22,6 +22,13 @@ struct PostgresCursor {
     values: Vec<String>,
     sort: Option<PreviewSort>,
     time_filter: Option<PreviewTimeFilter>,
+    time_filter_kind: Option<TimeFilterKind>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TimeFilterKind {
+    WithTimeZone,
+    WithoutTimeZone,
 }
 
 // Non-null values use PostgreSQL's JSON conversion, which may not preserve
@@ -165,15 +172,20 @@ pub(crate) async fn load_preview(
     };
     let keyset = supports_keyset(&cursor_columns, &request);
     let mut time_filter = request.time_filter.clone();
+    let mut time_filter_kind = None;
     if let Some(filter) = &mut time_filter {
-        if !metadata.columns.iter().any(|column| {
-            column.name == filter.column
-                && column.type_schema == "pg_catalog"
-                && column.type_name == "timestamptz"
-        }) {
-            return Err(
-                "The time filter column is missing or is not a timestamp with time zone.".into(),
-            );
+        time_filter_kind = metadata.columns.iter().find_map(|column| {
+            if column.name != filter.column || column.type_schema != "pg_catalog" {
+                return None;
+            }
+            match column.type_name.as_str() {
+                "timestamptz" => Some(TimeFilterKind::WithTimeZone),
+                "timestamp" => Some(TimeFilterKind::WithoutTimeZone),
+                _ => None,
+            }
+        });
+        if time_filter_kind.is_none() {
+            return Err("The time filter column is missing or is not a timestamp.".into());
         }
         if filter.end_millis.is_none() {
             filter.end_millis = Some(
@@ -189,7 +201,9 @@ pub(crate) async fn load_preview(
     let (offset, last_page_rows) = if request.last_page {
         let filter_sql = time_filter
             .as_ref()
-            .map(|filter| time_filter_predicate(filter, 3))
+            .map(|filter| {
+                time_filter_predicate(filter, time_filter_kind.expect("validated time filter"), 3)
+            })
             .transpose()?
             .unwrap_or_default();
         let count_sql = format!(
@@ -233,6 +247,7 @@ pub(crate) async fn load_preview(
                 && cursor.relation == relation
                 && cursor.sort == request.sort
                 && cursor.time_filter == time_filter
+                && cursor.time_filter_kind == time_filter_kind
                 && cursor.columns
                     == cursor_columns
                         .iter()
@@ -259,7 +274,9 @@ pub(crate) async fn load_preview(
     };
     let filter_sql = time_filter
         .as_ref()
-        .map(|filter| time_filter_predicate(filter, 5))
+        .map(|filter| {
+            time_filter_predicate(filter, time_filter_kind.expect("validated time filter"), 5)
+        })
         .transpose()?
         .unwrap_or_default();
     let sql = format!(
@@ -326,6 +343,7 @@ pub(crate) async fn load_preview(
             values,
             sort: request.sort.clone(),
             time_filter: time_filter.clone(),
+            time_filter_kind,
         }))
     } else {
         None
@@ -411,14 +429,23 @@ pub(crate) async fn load_preview(
     })
 }
 
-fn time_filter_predicate(filter: &PreviewTimeFilter, parameter: usize) -> Result<String, String> {
+fn time_filter_predicate(
+    filter: &PreviewTimeFilter,
+    kind: TimeFilterKind,
+    parameter: usize,
+) -> Result<String, String> {
     let column = quote_identifier(&filter.column)?;
     let interval = match filter.period {
         RecentPeriod::Hour => "1 hour",
         RecentPeriod::Day => "24 hours",
     };
+    let end = format!("pg_catalog.to_timestamp(${parameter}::double precision)");
+    let end = match kind {
+        TimeFilterKind::WithTimeZone => end,
+        TimeFilterKind::WithoutTimeZone => format!("({end} AT TIME ZONE 'UTC')"),
+    };
     Ok(format!(
-        " AND t.{column} >= pg_catalog.to_timestamp(${parameter}::double precision) - INTERVAL '{interval}' AND t.{column} < pg_catalog.to_timestamp(${parameter}::double precision)"
+        " AND t.{column} >= {end} - INTERVAL '{interval}' AND t.{column} < {end}"
     ))
 }
 
@@ -533,11 +560,16 @@ mod tests {
             period: RecentPeriod::Hour,
             end_millis: Some(1_000_000),
         };
-        let sql = time_filter_predicate(&filter, 5).unwrap();
+        let sql = time_filter_predicate(&filter, TimeFilterKind::WithTimeZone, 5).unwrap();
         assert!(sql.contains("t.\"event\"\"time\" >="));
         assert!(sql.contains("INTERVAL '1 hour'"));
         assert!(sql.contains("t.\"event\"\"time\" <"));
         assert_eq!(sql.matches("$5::double precision").count(), 2);
+        assert!(!sql.contains("AT TIME ZONE"));
+
+        let naive_sql = time_filter_predicate(&filter, TimeFilterKind::WithoutTimeZone, 3).unwrap();
+        assert_eq!(naive_sql.matches("AT TIME ZONE 'UTC'").count(), 2);
+        assert_eq!(naive_sql.matches("$3::double precision").count(), 2);
     }
 
     #[tokio::test]

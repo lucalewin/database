@@ -10,7 +10,8 @@ use crate::{
     },
     database::{
         driver::{
-            ColumnMetadata, DatabaseConnection, DatabaseDriver, DatabaseMetadata, TimeDimension,
+            ColumnMetadata, DatabaseConnection, DatabaseDriver, DatabaseMetadata,
+            HypertableDetails, HypertableDimension, TimeDimension,
         },
         query::QueryOutput,
         table::{ApplyError, EditSnapshot, PreviewPage, PreviewRequest, StagedEdits},
@@ -51,6 +52,43 @@ struct PostgresConnection {
 }
 
 impl DatabaseConnection for PostgresConnection {
+    fn hypertable_details<'a>(
+        &'a self,
+        schema: &'a str,
+        table: &'a str,
+    ) -> BoxFuture<'a, Result<HypertableDetails, String>> {
+        Box::pin(async move {
+            let summary = sqlx::query_as::<_, (i64, bool)>(
+                "SELECT num_chunks::bigint, compression_enabled FROM timescaledb_information.hypertables WHERE hypertable_schema = $1 AND hypertable_name = $2",
+            ).bind(schema).bind(table).fetch_optional(&self.pool);
+            let dimensions = sqlx::query_as::<_, (String, String, String, Option<String>, Option<i32>)>(
+                "SELECT dimension_type::text, column_name::text, column_type::text, COALESCE(time_interval::text, integer_interval::text), num_partitions::integer FROM timescaledb_information.dimensions WHERE hypertable_schema = $1 AND hypertable_name = $2 ORDER BY dimension_number",
+            ).bind(schema).bind(table).fetch_all(&self.pool);
+            let (summary, dimensions) = tokio::join!(summary, dimensions);
+            let summary = summary.ok().flatten();
+            let dimensions = dimensions.ok().map(|rows| {
+                rows.into_iter()
+                    .map(
+                        |(kind, column, data_type, interval, partitions)| HypertableDimension {
+                            kind,
+                            column,
+                            data_type,
+                            interval,
+                            partitions,
+                        },
+                    )
+                    .collect()
+            });
+            if summary.is_none() && dimensions.as_ref().is_none_or(Vec::is_empty) {
+                return Err("Hypertable details are unavailable. The table may have changed, or TimescaleDB metadata may not be accessible.".into());
+            }
+            Ok(HypertableDetails {
+                chunks: summary.map(|(chunks, _)| chunks),
+                compression_enabled: summary.map(|(_, enabled)| enabled),
+                dimensions,
+            })
+        })
+    }
     fn metadata(
         &self,
         preferred_schema: Option<String>,
@@ -182,7 +220,7 @@ impl DatabaseConnection for PostgresConnection {
                 // not prevent ordinary PostgreSQL browsing.
                 let dimensions = sqlx::query_as::<_, (String, String, String, bool)>(
                     "SELECT hypertable_name::text, column_name::text, column_type::text, \
-                     column_type = 'pg_catalog.timestamptz'::regtype \
+                     column_type IN ('pg_catalog.timestamptz'::regtype, 'pg_catalog.timestamp'::regtype) \
                      FROM timescaledb_information.dimensions \
                      WHERE hypertable_schema = $1 AND dimension_number = 1 AND dimension_type = 'Time'",
                 ).bind(&schema).fetch_all(&self.pool).await.unwrap_or_default();

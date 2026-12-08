@@ -42,6 +42,11 @@ same edit metadata to preview and update. `pagination.rs` owns PostgreSQL's
 indexed ordering and cursor predicates. These are PostgreSQL implementation
 details; other drivers should use their own queries and token types.
 
+Recent-time filters support PostgreSQL `timestamptz` and `timestamp` time
+dimensions. A timestamp without time zone is interpreted as UTC; the query
+converts the range bounds rather than the column to preserve index use. This
+interpretation is shown in the time-range control's tooltip.
+
 The preview checks the exact relation name, takes an access-share lock, checks
 identity again, reads the data, and verifies identity before committing. Keep
 these checks and the optimistic row checks when modifying the queries. The
