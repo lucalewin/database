@@ -16,12 +16,13 @@ use crate::ui::explorer::DatabaseTarget;
 use scratchpad::SqlScratchpad;
 use table::TableTab;
 
-actions!(workspace_table, [CopySelection, EditCell]);
+actions!(workspace_table, [CopySelection, EditCell, DuplicateRow]);
 
 pub(crate) fn init_table(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-c", CopySelection, Some("WorkspaceTable")),
         KeyBinding::new("f2", EditCell, Some("WorkspaceTable")),
+        KeyBinding::new("ctrl-d", DuplicateRow, Some("WorkspaceTable")),
     ]);
 }
 

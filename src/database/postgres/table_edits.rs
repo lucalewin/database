@@ -169,6 +169,87 @@ pub(crate) async fn apply_edits(
             )));
         }
     }
+    for &row_ix in &edits.deleted {
+        let row = snapshot
+            .rows
+            .get(row_ix)
+            .ok_or_else(|| reject("The selected row is no longer valid.".into()))?;
+        let mut query: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+            "DELETE FROM {qualified} AS t WHERE t.tableoid::bigint = "
+        ));
+        query
+            .push_bind(row.table_oid)
+            .push(" AND t.ctid::text = ")
+            .push_bind(row.ctid.clone())
+            .push(" AND t.xmin::text = ")
+            .push_bind(row.xmin.clone());
+        if row.key_values.len() != snapshot.keys.len() {
+            return Err(reject("The row identity is incomplete.".into()));
+        }
+        for (key, value) in snapshot.keys.iter().zip(&row.key_values) {
+            query
+                .push(" AND t.")
+                .push(quote_identifier(key).map_err(&reject)?)
+                .push("::text = ")
+                .push_bind(value.clone());
+        }
+        let result = query
+            .build()
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| reject(format!("Could not delete preview row {}: {e}", row_ix + 1)))?;
+        if result.rows_affected() != 1 {
+            return Err(reject(format!(
+                "Preview row {} changed or is no longer writable. No changes were applied.",
+                row_ix + 1
+            )));
+        }
+    }
+    for values in &edits.inserted {
+        if values.len() != snapshot.columns.len() {
+            return Err(reject("The new row is no longer valid.".into()));
+        }
+        let specified: Vec<_> = values
+            .iter()
+            .enumerate()
+            .filter_map(|(i, value)| value.as_ref().map(|value| (i, value)))
+            .collect();
+        let mut query: QueryBuilder<Postgres> =
+            QueryBuilder::new(format!("INSERT INTO {qualified}"));
+        if specified.is_empty() {
+            query.push(" DEFAULT VALUES");
+        } else {
+            query.push(" (");
+            for (n, (i, _)) in specified.iter().enumerate() {
+                if n > 0 {
+                    query.push(", ");
+                }
+                let column = &snapshot.columns[*i];
+                if column.editable_type.is_none() {
+                    return Err(reject("A new row contains a non-writable column.".into()));
+                }
+                query.push(quote_identifier(&column.name).map_err(&reject)?);
+            }
+            query.push(") VALUES (");
+            for (n, (i, value)) in specified.iter().enumerate() {
+                if n > 0 {
+                    query.push(", ");
+                }
+                query.push_bind((*value).clone()).push("::text::").push(
+                    snapshot.columns[*i]
+                        .editable_type
+                        .as_ref()
+                        .expect("validated column"),
+                );
+            }
+            query.push(")");
+        }
+        query
+            .build()
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| reject(format!("Could not insert row: {e}")))?;
+    }
     tx.commit().await.map_err(|e| {
         ApplyError::CommitUnknown(format!(
             "The commit result is unknown: {e}. Reload the table before retrying."

@@ -152,15 +152,36 @@ impl WorkspaceTableDelegate {
     }
 
     pub(crate) fn value_at(&self, row: usize, col: usize) -> Option<&str> {
+        if let Some(snapshot) = &self.edit_snapshot
+            && row >= snapshot.rows.len()
+            && let Some(Some(value)) = self
+                .edits
+                .inserted
+                .get(row - snapshot.rows.len())
+                .and_then(|values| values.get(col))
+        {
+            return value.as_deref();
+        }
         match self.edits.get(row, col) {
             Some(value) => value.as_deref(),
             None => self.rows[row][col].as_deref(),
         }
     }
 
+    fn is_default(&self, row: usize, col: usize) -> bool {
+        self.edit_snapshot
+            .as_ref()
+            .and_then(|snapshot| row.checked_sub(snapshot.rows.len()))
+            .and_then(|row| self.edits.inserted.get(row))
+            .and_then(|values| values.get(col))
+            .is_some_and(Option::is_none)
+    }
+
     pub(crate) fn cell_text_at(&self, row_ix: usize, col_ix: usize) -> String {
         match col_ix.checked_sub(1) {
+            None if self.edits.deleted.contains(&row_ix) => "Deleted".into(),
             None => (self.row_offset + row_ix as u64 + 1).to_string(),
+            Some(ix) if self.is_default(row_ix, ix) => "DEFAULT".into(),
             Some(ix) => self.value_at(row_ix, ix).unwrap_or("NULL").to_owned(),
         }
     }
@@ -168,6 +189,7 @@ impl WorkspaceTableDelegate {
     pub(crate) fn cell_label_at(&self, row_ix: usize, col_ix: usize) -> String {
         match col_ix.checked_sub(1) {
             None => format!("Row {}", self.row_offset + row_ix as u64 + 1),
+            Some(ix) if self.is_default(row_ix, ix) => "Database default".into(),
             Some(ix) => self.value_at(row_ix, ix).unwrap_or("SQL NULL").to_owned(),
         }
     }
@@ -413,7 +435,11 @@ impl TableDelegate for WorkspaceTableDelegate {
                             table.set_selected_cell(row_ix, col_ix, cx);
                         }
                     }))
-                    .child(preview_cell_display(value).into_owned()),
+                    .child(if self.is_default(row_ix, col_ix - 1) {
+                        "DEFAULT".to_owned()
+                    } else {
+                        preview_cell_display(value).into_owned()
+                    }),
             )
             .into_any_element()
     }

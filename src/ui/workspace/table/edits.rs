@@ -1,4 +1,4 @@
-use gpui_kit::component::{WindowExt as _, notification::Notification};
+use gpui_kit::component::{WindowExt as _, notification::Notification, table::TableSelection};
 use gpui_kit::{App, Context, Focusable as _, Window};
 use std::time::Instant;
 
@@ -64,20 +64,13 @@ impl TableTab {
         {
             return;
         }
-        let Some(original) = snapshot
-            .rows
-            .get(row)
-            .and_then(|row| row.originals.get(col))
-        else {
+        if delegate.edits.deleted.contains(&row) {
+            return;
+        }
+        let Some(_) = delegate.rows.get(row).and_then(|row| row.get(col)) else {
             return;
         };
-        let value = delegate
-            .edits
-            .get(row, col)
-            .unwrap_or(original)
-            .as_deref()
-            .unwrap_or("")
-            .to_owned();
+        let value = delegate.value_at(row, col).unwrap_or("").to_owned();
         self.editor
             .update(cx, |editor, cx| editor.set_value(value, window, cx));
         self.edits.editing = Some((row, col));
@@ -142,7 +135,11 @@ impl TableTab {
         self.cancel_edit(window, cx);
         if let Some(table) = &self.table {
             table.update(cx, |table, cx| {
-                table.delegate_mut().edits.clear();
+                let delegate = table.delegate_mut();
+                if let Some(snapshot) = &delegate.edit_snapshot {
+                    delegate.rows.truncate(snapshot.rows.len());
+                }
+                delegate.edits.clear();
                 if self.edits.outcome_unknown {
                     table.delegate_mut().edit_snapshot = None;
                 }
@@ -155,6 +152,97 @@ impl TableTab {
             None
         };
         self.edits.outcome_unknown = false;
+        cx.notify();
+    }
+
+    pub(crate) fn add_row(&mut self, duplicate: bool, cx: &mut Context<Self>) {
+        if self.edits.applying
+            || self.edits.outcome_unknown
+            || self.edits.editing.is_some()
+            || self.preview_load.target.is_some()
+        {
+            return;
+        }
+        let Some(table) = &self.table else {
+            return;
+        };
+        table.update(cx, |table, cx| {
+            let selected = match table.selection() {
+                TableSelection::Cell(row, _) | TableSelection::Row(row) => Some(row),
+                _ => None,
+            };
+            let delegate = table.delegate_mut();
+            let Some(snapshot) = &delegate.edit_snapshot else {
+                return;
+            };
+            let values = if duplicate {
+                let Some(row) = selected.filter(|row| {
+                    *row < delegate.rows.len() && !delegate.edits.deleted.contains(row)
+                }) else {
+                    return;
+                };
+                snapshot
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(|(col, column)| {
+                        if column.editable {
+                            Some(delegate.value_at(row, col).map(str::to_owned))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                vec![None; snapshot.columns.len()]
+            };
+            delegate
+                .rows
+                .push(values.iter().map(|value| value.clone().flatten()).collect());
+            delegate.edits.add_row(values);
+            let new_row = delegate.rows.len() - 1;
+            if !delegate.columns.is_empty() {
+                table.set_selected_cell(new_row, 1, cx);
+                table.scroll_to_row(new_row, cx);
+            }
+            cx.notify();
+        });
+        self.error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn remove_row(&mut self, cx: &mut Context<Self>) {
+        if self.edits.applying
+            || self.edits.outcome_unknown
+            || self.edits.editing.is_some()
+            || self.preview_load.target.is_some()
+        {
+            return;
+        }
+        let Some(table) = &self.table else {
+            return;
+        };
+        table.update(cx, |table, cx| {
+            let row = match table.selection() {
+                TableSelection::Cell(row, _) | TableSelection::Row(row) => row,
+                _ => return,
+            };
+            let delegate = table.delegate_mut();
+            let Some(snapshot) = &delegate.edit_snapshot else {
+                return;
+            };
+            let original_count = snapshot.rows.len();
+            if row >= delegate.rows.len() {
+                return;
+            }
+            delegate.edits.remove_row(row, original_count);
+            if row >= original_count {
+                delegate.rows.remove(row);
+                table.clear_selection(cx);
+            }
+            cx.notify();
+        });
+        self.error = None;
         cx.notify();
     }
 

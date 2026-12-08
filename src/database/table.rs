@@ -1,4 +1,8 @@
-use std::{any::Any, collections::BTreeMap, sync::Arc};
+use std::{
+    any::Any,
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use uuid::Uuid;
 
@@ -149,6 +153,8 @@ impl EditSnapshot {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StagedEdits {
     values: BTreeMap<(usize, usize), Option<String>>,
+    pub(crate) inserted: Vec<Vec<Option<Option<String>>>>,
+    pub(crate) deleted: BTreeSet<usize>,
 }
 
 impl StagedEdits {
@@ -162,6 +168,16 @@ impl StagedEdits {
         let Some(column) = snapshot.columns.get(col) else {
             return false;
         };
+        if row >= snapshot.rows.len() {
+            let Some(values) = self.inserted.get_mut(row - snapshot.rows.len()) else {
+                return false;
+            };
+            if !column.editable {
+                return false;
+            }
+            values[col] = Some(value);
+            return true;
+        }
         let Some(original) = snapshot
             .rows
             .get(row)
@@ -184,13 +200,26 @@ impl StagedEdits {
         self.values.get(&(row, col))
     }
     pub(crate) fn len(&self) -> usize {
-        self.values.len()
+        self.values.len() + self.inserted.len() + self.deleted.len()
     }
     pub(crate) fn is_empty(&self) -> bool {
-        self.values.is_empty()
+        self.values.is_empty() && self.inserted.is_empty() && self.deleted.is_empty()
     }
     pub(crate) fn clear(&mut self) {
         self.values.clear();
+        self.inserted.clear();
+        self.deleted.clear();
+    }
+    pub(crate) fn add_row(&mut self, values: Vec<Option<Option<String>>>) {
+        self.inserted.push(values);
+    }
+    pub(crate) fn remove_row(&mut self, row: usize, original_count: usize) {
+        if row < original_count {
+            self.values.retain(|(r, _), _| *r != row);
+            self.deleted.insert(row);
+        } else if row - original_count < self.inserted.len() {
+            self.inserted.remove(row - original_count);
+        }
     }
     pub(crate) fn iter(&self) -> impl Iterator<Item = ((usize, usize), &Option<String>)> {
         self.values.iter().map(|(key, value)| (*key, value))
@@ -203,4 +232,37 @@ pub(crate) enum ApplyError {
     Rejected(String),
     /// A commit may have occurred; the preview must be verified before retrying.
     CommitUnknown(String),
+}
+
+#[cfg(test)]
+mod row_tests {
+    use crate::database::table::{EditColumn, EditRow, EditSnapshot, StagedEdits};
+
+    #[test]
+    fn row_changes_keep_defaults_nulls_and_original_indices_distinct() {
+        let snapshot = EditSnapshot::new(
+            vec![EditColumn {
+                name: "value".into(),
+                editable: true,
+            }],
+            vec![EditRow {
+                originals: vec![Some("original".into())],
+            }],
+            (),
+        );
+        let mut edits = StagedEdits::default();
+        edits.add_row(vec![None]);
+        assert_eq!(edits.inserted[0][0], None);
+        assert!(edits.stage(&snapshot, 1, 0, None));
+        assert_eq!(edits.inserted[0][0], Some(None));
+        assert!(edits.stage(&snapshot, 0, 0, Some("changed".into())));
+        edits.remove_row(0, 1);
+        assert!(edits.get(0, 0).is_none());
+        assert!(edits.deleted.contains(&0));
+        edits.remove_row(1, 1);
+        assert!(edits.inserted.is_empty());
+        assert_eq!(edits.len(), 1);
+        edits.clear();
+        assert!(edits.is_empty());
+    }
 }

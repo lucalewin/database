@@ -25,7 +25,7 @@ use crate::database::table::{PREVIEW_PAGE_SIZE, PreviewCursor, PreviewRequest, R
 use crate::session::Session;
 use std::collections::BTreeMap;
 
-use crate::ui::workspace::{CopySelection, EditCell, TableTarget};
+use crate::ui::workspace::{CopySelection, DuplicateRow, EditCell, TableTarget};
 
 pub(crate) use delegate::{CellRange, WorkspaceTableDelegate, accelerated_offset, review_value};
 use gpui_kit::{
@@ -306,7 +306,7 @@ impl Panel for TableTab {
 impl Render for TableTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let table = self.table.clone();
-        let (editable, changes, change_count) = table
+        let (editable, row_available, can_add, changes, change_count) = table
             .as_ref()
             .map(|table| {
                 let state = table.read(cx);
@@ -316,14 +316,23 @@ impl Render for TableTab {
                     .and_then(|(row, col)| col.checked_sub(1).map(|col| (row, col)))
                     .is_some_and(|(row, col)| {
                         delegate.edit_snapshot.as_ref().is_some_and(|snapshot| {
-                            snapshot.rows.get(row).is_some()
+                            row < delegate.rows.len()
+                                && !delegate.edits.deleted.contains(&row)
                                 && snapshot
                                     .columns
                                     .get(col)
                                     .is_some_and(|column| column.editable)
                         })
                     });
-                let changes = delegate
+                let can_add = delegate.edit_snapshot.is_some();
+                let row_available = match state.selection() {
+                    gpui_kit::component::table::TableSelection::Cell(row, _)
+                    | gpui_kit::component::table::TableSelection::Row(row) => {
+                        row < delegate.rows.len() && !delegate.edits.deleted.contains(&row)
+                    }
+                    _ => false,
+                };
+                let mut changes = delegate
                     .edit_snapshot
                     .as_ref()
                     .map(|snapshot| {
@@ -343,7 +352,31 @@ impl Render for TableTab {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                (editable, changes, delegate.edits.len())
+                changes.extend(
+                    delegate
+                        .edits
+                        .deleted
+                        .iter()
+                        .map(|row| format!("Delete row {}", row + 1)),
+                );
+                changes.extend(delegate.edits.inserted.iter().enumerate().map(|(row, _)| {
+                    format!(
+                        "New row {}",
+                        delegate
+                            .edit_snapshot
+                            .as_ref()
+                            .map_or(0, |snapshot| snapshot.rows.len())
+                            + row
+                            + 1
+                    )
+                }));
+                (
+                    editable,
+                    row_available,
+                    can_add,
+                    changes,
+                    delegate.edits.len(),
+                )
             })
             .unwrap_or_default();
 
@@ -544,6 +577,9 @@ impl Render for TableTab {
                         },
                     )
                     .child(div().flex_1())
+                    .child(Button::new("add-row").small().ghost().label("Add row").disabled(!can_add || self.edits.editing.is_some() || self.edits.applying || self.edits.outcome_unknown || self.preview_load.target.is_some()).on_click(cx.listener(|this, _, _, cx| this.add_row(false, cx))))
+                    .child(Button::new("duplicate-row").small().ghost().label("Duplicate row").tooltip("Duplicate selected row (Ctrl+D)").disabled(!can_add || !row_available || self.edits.editing.is_some() || self.edits.applying || self.edits.outcome_unknown || self.preview_load.target.is_some()).on_click(cx.listener(|this, _, _, cx| this.add_row(true, cx))))
+                    .child(Button::new("remove-row").small().ghost().label("Delete row").disabled(!can_add || !row_available || self.edits.editing.is_some() || self.edits.applying || self.edits.outcome_unknown || self.preview_load.target.is_some()).on_click(cx.listener(|this, _, _, cx| this.remove_row(cx))))
                     .when(change_count > 0 || self.edits.editing.is_some(), |bar| {
                         bar.child(
                             div()
@@ -665,6 +701,7 @@ impl Render for TableTab {
                                     this.cancel_edit(window, cx);
                                 }
                             }))
+                            .on_action(cx.listener(|this, _: &DuplicateRow, _, cx| this.add_row(true, cx)))
                             .on_action(cx.listener(|this, _: &EditCell, window, cx| {
                                 this.begin_edit(window, cx)
                             }))
