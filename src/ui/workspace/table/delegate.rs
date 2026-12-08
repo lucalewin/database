@@ -96,6 +96,30 @@ impl WorkspaceTableDelegate {
     }
 
     pub(crate) fn selection_csv(&self, selection: TableSelection) -> Option<String> {
+        let range = self.selected_range(selection)?;
+        let first_row = range.anchor.0.min(range.end.0);
+        let last_row = range.anchor.0.max(range.end.0);
+        let first_col = range.anchor.1.min(range.end.1);
+        let last_col = range.anchor.1.max(range.end.1);
+        let mut csv = String::new();
+        for row_ix in first_row..=last_row {
+            if row_ix > first_row {
+                csv.push('\n');
+            }
+            for col_ix in first_col..=last_col {
+                if col_ix > first_col {
+                    csv.push(',');
+                }
+                match self.edit_value_at(row_ix, col_ix - 1) {
+                    Some(value) => append_csv_value(&mut csv, value),
+                    None => csv.push_str("NULL"),
+                }
+            }
+        }
+        Some(csv)
+    }
+
+    pub(crate) fn selected_range(&self, selection: TableSelection) -> Option<CellRange> {
         let last_row = self.rows.len().checked_sub(1)?;
         let last_col = self.columns.len();
         if last_col == 0 {
@@ -120,7 +144,6 @@ impl WorkspaceTableDelegate {
             },
             _ => return None,
         };
-        let first_row = range.anchor.0.min(range.end.0);
         let last_row = range.anchor.0.max(range.end.0);
         let first_col = range.anchor.1.min(range.end.1);
         let last_col = range.anchor.1.max(range.end.1);
@@ -128,20 +151,7 @@ impl WorkspaceTableDelegate {
             return None;
         }
 
-        let mut csv = String::new();
-        for row_ix in first_row..=last_row {
-            if row_ix > first_row {
-                csv.push('\n');
-            }
-            for col_ix in first_col..=last_col {
-                if col_ix > first_col {
-                    csv.push(',');
-                }
-                let value = self.value_at(row_ix, col_ix - 1).unwrap_or("NULL");
-                append_csv_value(&mut csv, value);
-            }
-        }
-        Some(csv)
+        Some(range)
     }
 
     pub(crate) fn column_at(&self, col_ix: usize) -> &Column {
@@ -166,6 +176,23 @@ impl WorkspaceTableDelegate {
             Some(value) => value.as_deref(),
             None => self.rows[row][col].as_deref(),
         }
+    }
+
+    /// Return the database input representation for editable original cells.
+    pub(crate) fn edit_value_at(&self, row: usize, col: usize) -> Option<&str> {
+        if let Some(snapshot) = &self.edit_snapshot
+            && snapshot
+                .columns
+                .get(col)
+                .is_some_and(|column| column.editable)
+            && let Some(original) = snapshot
+                .rows
+                .get(row)
+                .and_then(|row| row.originals.get(col))
+        {
+            return self.edits.get(row, col).unwrap_or(original).as_deref();
+        }
+        self.value_at(row, col)
     }
 
     fn is_default(&self, row: usize, col: usize) -> bool {
@@ -227,7 +254,7 @@ pub(crate) fn accelerated_offset(current: Pixels, max: Pixels, delta: Pixels) ->
 }
 
 pub(crate) fn append_csv_value(csv: &mut String, value: &str) {
-    if value.is_empty() || value.contains([',', '"', '\r', '\n']) {
+    if value.is_empty() || value == "NULL" || value.contains([',', '"', '\r', '\n']) {
         csv.push('"');
         for ch in value.chars() {
             if ch == '"' {

@@ -70,7 +70,7 @@ impl TableTab {
         let Some(_) = delegate.rows.get(row).and_then(|row| row.get(col)) else {
             return;
         };
-        let value = delegate.value_at(row, col).unwrap_or("").to_owned();
+        let value = delegate.edit_value_at(row, col).unwrap_or("").to_owned();
         self.editor
             .update(cx, |editor, cx| editor.set_value(value, window, cx));
         self.edits.editing = Some((row, col));
@@ -187,7 +187,7 @@ impl TableTab {
                     .enumerate()
                     .map(|(col, column)| {
                         if column.editable {
-                            Some(delegate.value_at(row, col).map(str::to_owned))
+                            Some(delegate.edit_value_at(row, col).map(str::to_owned))
                         } else {
                             None
                         }

@@ -241,7 +241,7 @@ fn copy_selection_formats_raw_values_as_csv_without_headers_or_row_numbers() {
     );
     assert_eq!(
         delegate.selection_csv(TableSelection::Column(3)).as_deref(),
-        Some("NULL\nnull\nNULL")
+        Some("NULL\nnull\n\"NULL\"")
     );
     assert_eq!(delegate.selection_csv(TableSelection::None), None);
     assert_eq!(delegate.selection_csv(TableSelection::Column(0)), None);

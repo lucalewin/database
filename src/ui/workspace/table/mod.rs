@@ -1,6 +1,7 @@
 pub(crate) mod delegate;
 mod edits;
 mod hypertable_details;
+mod paste;
 mod preview_load;
 mod sizing;
 
@@ -25,7 +26,7 @@ use crate::database::table::{PREVIEW_PAGE_SIZE, PreviewCursor, PreviewRequest, R
 use crate::session::Session;
 use std::collections::BTreeMap;
 
-use crate::ui::workspace::{CopySelection, DuplicateRow, EditCell, TableTarget};
+use crate::ui::workspace::{CopySelection, DuplicateRow, EditCell, PasteSelection, TableTarget};
 
 pub(crate) use delegate::{CellRange, WorkspaceTableDelegate, accelerated_offset, review_value};
 use gpui_kit::{
@@ -695,11 +696,14 @@ impl Render for TableTab {
                     div().flex_1().flex().flex_col().min_h_0().min_w_0().child(
                         div()
                             .id("preview-table-container")
-                            .key_context("WorkspaceTable")
+                            .when(self.edits.editing.is_none(), |table| table.key_context("WorkspaceTable"))
                             .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                                 if this.edits.editing.is_some() {
                                     this.cancel_edit(window, cx);
                                 }
+                            }))
+                            .on_action(cx.listener(|this, _: &PasteSelection, _, cx| {
+                                if this.edits.editing.is_none() { this.paste_selection(cx); } else { cx.propagate(); }
                             }))
                             .on_action(cx.listener(|this, _: &DuplicateRow, _, cx| this.add_row(true, cx)))
                             .on_action(cx.listener(|this, _: &EditCell, window, cx| {
