@@ -250,8 +250,8 @@ impl Render for ViewerWorkspace {
     }
 }
 
-// const THEME_NAME: &str = "One Dark Pro";
-const ONE_DARK_THEME: &str = include_str!("../themes/one-dark.json");
+const THEME_NAME: &str = "DB Viewer Dark";
+const CUSTOM_THEME: &str = include_str!("../themes/db-viewer-dark.json");
 
 fn main() {
     let runtime = tokio::runtime::Runtime::new().expect("Failed to start database runtime");
@@ -262,21 +262,21 @@ fn main() {
         init_table(cx);
         // Theme::change(ThemeMode::Light, None, cx);
         ThemeRegistry::global_mut(cx)
-            .load_themes_from_str(ONE_DARK_THEME)
-            .expect("Failed to load the embedded One Dark Pro theme");
+            .load_themes_from_str(CUSTOM_THEME)
+            .expect("Failed to load the embedded DB Viewer Dark theme");
 
         // The embedded theme works from any directory; watch the local copy when available.
         let themes_dir = PathBuf::from("./themes");
-        if themes_dir.join("one-dark.json").is_file()
+        if themes_dir.join("db-viewer-dark.json").is_file()
             && let Err(err) = ThemeRegistry::watch_dir(themes_dir, cx, |_| {})
         {
             eprintln!("Failed to watch themes directory: {err}");
         }
         let theme = ThemeRegistry::global(cx)
             .themes()
-            .get("One Dark Pro")
+            .get(THEME_NAME)
             .cloned()
-            .expect("One Dark Pro is missing from the embedded theme file");
+            .expect("DB Viewer Dark is missing from the embedded theme file");
         Theme::update(cx, |current| current.apply_config(&theme));
 
         let options = WindowOptions {
@@ -291,30 +291,28 @@ fn main() {
         .expect("Failed to open window");
     });
 }
-//
-// #[cfg(test)]
-// mod tests {
-//     use gpui_kit::{
-//         Hsla,
-//         component::{Theme, ThemeMode, ThemeRegistry},
-//         rgb,
-//     };
-//
-//     use super::{ONE_DARK_THEME, THEME_NAME};
-//
-//     #[test]
-//     fn one_dark_theme_is_registered_and_applies_its_colors() {
-//         let mut registry = ThemeRegistry::default();
-//         registry.load_themes_from_str(ONE_DARK_THEME).unwrap();
-//         let config = registry.themes().get(THEME_NAME).expect("theme name");
-//         assert_eq!(config.mode, ThemeMode::Dark);
-//
-//         let mut theme = Theme::default();
-//         theme.apply_config(config);
-//         assert_eq!(theme.mode, ThemeMode::Dark);
-//         assert_eq!(theme.colors.background, Hsla::from(rgb(0x23272e)));
-//         assert_eq!(theme.colors.foreground, Hsla::from(rgb(0xabb2bf)));
-//         assert_eq!(theme.colors.border, Hsla::from(rgb(0x3e4452)));
-//         assert_eq!(theme.colors.tab_bar, Hsla::from(rgb(0x1e2227)));
-//     }
-// }
+
+#[cfg(test)]
+mod theme_tests {
+    use crate::{CUSTOM_THEME, THEME_NAME};
+    use gpui_kit::{
+        Hsla,
+        component::{Theme, ThemeMode, ThemeRegistry},
+        rgb,
+    };
+
+    #[test]
+    fn custom_theme_loads_with_expected_table_and_accent_colors() {
+        let mut registry = ThemeRegistry::default();
+        registry.load_themes_from_str(CUSTOM_THEME).unwrap();
+        let config = registry.themes().get(THEME_NAME).expect("custom theme");
+        let mut theme = Theme::default();
+        theme.apply_config(config);
+        assert_eq!(theme.mode, ThemeMode::Dark);
+        assert_eq!(theme.colors.background, Hsla::from(rgb(0x1b1f27)));
+        assert_eq!(
+            theme.colors.table_active,
+            Hsla::from(rgb(0x55b8ff)).alpha(0.2)
+        );
+    }
+}
