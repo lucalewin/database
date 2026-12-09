@@ -270,6 +270,20 @@ impl DatabaseConnection for PostgresConnection {
         Box::pin(query_execution::execute(self.pool.clone(), schema, sql))
     }
 
+    fn execute_sql_cancellable<'a>(
+        &'a self,
+        schema: String,
+        sql: String,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> BoxFuture<'a, Result<QueryOutput, String>> {
+        Box::pin(query_execution::execute_cancellable(
+            self.pool.clone(),
+            schema,
+            sql,
+            cancel,
+        ))
+    }
+
     fn preview_table<'a>(
         &'a self,
         schema: &'a str,

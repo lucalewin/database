@@ -64,6 +64,8 @@ pub(crate) struct SqlScratchpad {
     explorer: Entity<Session>,
     runtime: Handle,
     running: bool,
+    cancelling: bool,
+    cancel_sender: Option<tokio::sync::watch::Sender<bool>>,
     result_scope: Option<String>,
     result_run: Option<&'static str>,
     result: Option<QueryOutput>,
@@ -125,6 +127,8 @@ impl SqlScratchpad {
             explorer,
             runtime,
             running: false,
+            cancelling: false,
+            cancel_sender: None,
             result_scope: None,
             result_run: None,
             result: None,
@@ -245,11 +249,16 @@ impl SqlScratchpad {
             }
         };
         self.running = true;
+        self.cancelling = false;
+        let (cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
+        self.cancel_sender = Some(cancel_sender);
         self.run_error = None;
         cx.notify();
         let started = Instant::now();
         let task = self.runtime.spawn(async move {
-            let result = connection.execute_sql(schema, sql).await;
+            let result = connection
+                .execute_sql_cancellable(schema, sql, cancel_receiver)
+                .await;
             (result, Instant::now())
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -261,6 +270,8 @@ impl SqlScratchpad {
                     session.record_request(RequestKind::Sql, started, finished, cx)
                 });
                 this.running = false;
+                this.cancelling = false;
+                this.cancel_sender = None;
                 this.result_scope = Some(scope);
                 this.result_run = Some(result_run);
                 match result {
@@ -279,6 +290,16 @@ impl SqlScratchpad {
             });
         })
         .detach();
+    }
+    fn cancel_query(&mut self, cx: &mut Context<Self>) {
+        if self.running
+            && !self.cancelling
+            && let Some(sender) = &self.cancel_sender
+        {
+            let _ = sender.send(true);
+            self.cancelling = true;
+            cx.notify();
+        }
     }
 }
 
@@ -421,10 +442,9 @@ impl Render for SqlScratchpad {
         } else if state.active_connection_tier().is_none() {
             "Connect to a database to run SQL"
         } else {
-            "SQL can change data"
+            ""
         };
         let show_status = production || state.loading() || state.active_connection_tier().is_none();
-        let inline_status = self.run_error.as_deref().unwrap_or(status);
         let min_height = window.rem_size() * 8.;
         let count = self
             .result
@@ -483,19 +503,24 @@ impl Render for SqlScratchpad {
                 .child(resizable_panel().size_range(min_height..gpui_kit::Pixels::MAX).child(
                     div().size_full().flex().flex_col().min_h_0().min_w_0()
                         .child(div().flex().items_center().gap_3().px_3().py_2().min_w_0()
-                            .child(div().flex().flex_col().min_w_0().flex_1()
-                                .child(div().text_sm().child("Query"))
-                                .child(div().text_xs().text_color(cx.theme().muted_foreground).truncate().child(target)))
-                            .when(!show_status, |bar| bar.child(div().min_w_0().text_xs()
-                                .text_color(if self.run_error.is_some() { cx.theme().danger } else { cx.theme().muted_foreground })
-                                .truncate().child(inline_status.to_owned())))
-                            .child(Button::new("run-sql").small().primary().icon(IconName::Play)
-                                .label(if has_selection { "Run selection" } else { "Run statement" })
+                            .child(Button::new("run-sql").small().success().icon(IconName::Play)
+                                .accessibility_label(if has_selection { "Run selection" } else { "Run statement" })
                                 .tooltip("Run selection or statement at cursor (Ctrl+Enter)")
                                 .disabled(disabled).on_click(cx.listener(|this, _, window, cx| this.run(RunMode::Statement, window, cx))))
-                            .child(Button::new("run-all-sql").small().ghost().label("Run all")
+                            .child(Button::new("run-all-sql").small().ghost().icon(IconName::ListStart)
+                                .accessibility_label("Run all statements")
                                 .tooltip("Run all statements in order (Ctrl+Shift+Enter)")
-                                .disabled(disabled).on_click(cx.listener(|this, _, window, cx| this.run(RunMode::All, window, cx)))))
+                                .disabled(disabled).on_click(cx.listener(|this, _, window, cx| this.run(RunMode::All, window, cx))))
+                            .child(Button::new("cancel-sql").small().danger().icon(IconName::Square)
+                                .accessibility_label("Cancel running query")
+                                .tooltip("Cancel running query")
+                                .disabled(!self.running || self.cancelling)
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_query(cx))))
+                            .child(div().flex_1())
+                            .when(self.running, |bar| bar.child(div().text_xs().text_color(cx.theme().muted_foreground).child(if self.cancelling { "Cancelling SQL…" } else { "Running SQL…" })))
+                            .when_some(self.run_error.as_ref(), |bar, error| bar.child(div().min_w_0().text_xs()
+                                .text_color(cx.theme().danger).truncate().child(error.clone())))
+                            .child(div().min_w_0().text_xs().text_color(cx.theme().muted_foreground).truncate().child(target)))
                         .when(show_status, |panel| panel.child(div().px_3().pb_2().text_xs().text_color(cx.theme().muted_foreground).child(status)))
                         .child(div().flex_1().min_h_0().min_w_0().child(Editor::new(&self.editor)
                             .appearance(false).bordered(false).rounded_none().h_full()

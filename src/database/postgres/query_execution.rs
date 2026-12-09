@@ -1,5 +1,8 @@
 use futures_util::TryStreamExt;
-use sqlx::{AssertSqlSafe, Column as _, Either, PgPool, Row as _, TypeInfo as _, ValueRef as _};
+use sqlx::{
+    AssertSqlSafe, Column as _, Connection as _, Either, PgConnection, PgPool, Row as _,
+    TypeInfo as _, ValueRef as _,
+};
 
 use super::postgis;
 
@@ -79,46 +82,68 @@ pub(crate) async fn execute(
     schema: String,
     sql: String,
 ) -> Result<QueryOutput, String> {
-    let mut connection = pool
-        .acquire()
-        .await
-        .map_err(|error| format!("Could not acquire a connection: {error}"))?;
-    connection.close_on_drop();
+    let (_sender, cancel) = tokio::sync::watch::channel(false);
+    execute_cancellable(pool, schema, sql, cancel).await
+}
 
-    if !schema.is_empty() {
-        sqlx::query(
-            "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1), false)",
-        )
-        .bind(&schema)
-        .execute(&mut *connection)
-        .await
-        .map_err(|error| format!("Could not select schema: {error}"))?;
+async fn wait_for_cancel(cancel: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *cancel.borrow_and_update() {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
-    sqlx::query("SELECT pg_catalog.set_config('statement_timeout', '30s', false)")
-        .execute(&mut *connection)
-        .await
-        .map_err(|error| format!("Could not set statement timeout: {error}"))?;
+}
 
-    // Simple-query results may describe custom types by OID without resolving
-    // their names. Resolve PostGIS types before starting the result stream.
-    let spatial_oids: Vec<i64> = sqlx::query_scalar(
-        "SELECT t.oid::bigint FROM pg_catalog.pg_type t \
-         JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_type'::regclass AND d.objid = t.oid \
-         JOIN pg_catalog.pg_extension e ON e.oid = d.refobjid \
-         WHERE d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.deptype = 'e' \
-         AND e.extname = 'postgis' AND t.typname IN ('geometry', 'geography')",
-    )
-    .fetch_all(&mut *connection)
-    .await
-    .map_err(|error| format!("Could not identify spatial types: {error}"))?;
-
+pub(crate) async fn execute_cancellable(
+    pool: PgPool,
+    schema: String,
+    sql: String,
+    mut cancel: tokio::sync::watch::Receiver<bool>,
+) -> Result<QueryOutput, String> {
+    let mut connection = tokio::select! {
+        connection = pool.acquire() => connection.map_err(|error| format!("Could not acquire a connection: {error}"))?,
+        _ = wait_for_cancel(&mut cancel) => return Err("Query cancelled before execution.".into()),
+    };
+    connection.close_on_drop();
+    let spatial_oids = tokio::select! {
+        result = prepare(&mut connection, &schema) => result?,
+        _ = wait_for_cancel(&mut cancel) => return Err("Query cancelled before execution.".into()),
+    };
+    let backend_pid: i32 = tokio::select! {
+        result = sqlx::query_scalar("SELECT pg_catalog.pg_backend_pid()").fetch_one(&mut *connection) => result.map_err(|error| format!("Could not identify query session: {error}"))?,
+        _ = wait_for_cancel(&mut cancel) => return Err("Query cancelled before execution.".into()),
+    };
+    if *cancel.borrow() {
+        return Err("Query cancelled before execution.".into());
+    }
     let mut output = Output::new();
     let mut current = None;
     let mut has_rows = false;
     let mut spatial_columns = Vec::new();
     let mut stream = sqlx::raw_sql(AssertSqlSafe(sql)).fetch_many(&mut *connection);
+    let mut cancel_requested = false;
     loop {
-        match stream.try_next().await {
+        let next = tokio::select! {
+            result = stream.try_next() => result,
+            _ = wait_for_cancel(&mut cancel), if !cancel_requested => {
+                cancel_requested = true;
+                let cancel_result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    let options = pool.connect_options();
+                    let mut cancel_connection = PgConnection::connect_with(&options).await?;
+                    sqlx::query_scalar::<_, bool>("SELECT pg_catalog.pg_cancel_backend($1)")
+                        .bind(backend_pid).fetch_one(&mut cancel_connection).await
+                }).await;
+                match cancel_result {
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(error)) => { output.result.error = Some(format!("Could not cancel query: {error}")); break; }
+                    Err(_) => { output.result.error = Some("Could not cancel query: request timed out.".into()); break; }
+                }
+            }
+        };
+        match next {
             Ok(Some(Either::Right(row))) => {
                 if !has_rows {
                     current = output.statement();
@@ -222,12 +247,58 @@ pub(crate) async fn execute(
             }
             Ok(None) => break,
             Err(error) => {
-                output.result.error = Some(format!("Query failed: {error}"));
+                output.result.error = Some(
+                    if cancel_requested
+                        && error
+                            .as_database_error()
+                            .and_then(|error| error.code())
+                            .as_deref()
+                            == Some("57014")
+                    {
+                        "Query cancelled.".into()
+                    } else {
+                        format!("Query failed: {error}")
+                    },
+                );
                 break;
             }
         }
     }
     Ok(output.finish())
+}
+
+async fn prepare(
+    connection: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
+    schema: &str,
+) -> Result<Vec<i64>, String> {
+    if !schema.is_empty() {
+        sqlx::query(
+            "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1), false)",
+        )
+        .bind(schema)
+        .execute(&mut **connection)
+        .await
+        .map_err(|error| format!("Could not select schema: {error}"))?;
+    }
+    sqlx::query("SELECT pg_catalog.set_config('statement_timeout', '30s', false)")
+        .execute(&mut **connection)
+        .await
+        .map_err(|error| format!("Could not set statement timeout: {error}"))?;
+
+    // Simple-query results may describe custom types by OID without resolving
+    // their names. Resolve PostGIS types before starting the result stream.
+    let spatial_oids: Vec<i64> = sqlx::query_scalar(
+        "SELECT t.oid::bigint FROM pg_catalog.pg_type t \
+         JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_type'::regclass AND d.objid = t.oid \
+         JOIN pg_catalog.pg_extension e ON e.oid = d.refobjid \
+         WHERE d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.deptype = 'e' \
+         AND e.extname = 'postgis' AND t.typname IN ('geometry', 'geography')",
+    )
+    .fetch_all(&mut **connection)
+    .await
+    .map_err(|error| format!("Could not identify spatial types: {error}"))?;
+
+    Ok(spatial_oids)
 }
 
 #[cfg(test)]
@@ -257,6 +328,56 @@ mod tests {
             row,
             vec![None, Some(String::new()), Some("NULL\tline\n".into())]
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL instance"]
+    async fn cancellation_stops_the_server_query_and_preserves_earlier_results() {
+        use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+        use std::time::Duration;
+
+        let socket = std::env::var("DBVIEWER_TEST_SOCKET").expect("disposable socket directory");
+        let options = PgConnectOptions::new()
+            .socket(socket)
+            .username("postgres")
+            .database("postgres");
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await
+            .unwrap();
+        let mut observer = PgConnection::connect_with(&options).await.unwrap();
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(execute_cancellable(
+            pool.clone(),
+            "public".into(),
+            "SELECT 1 AS completed; SELECT pg_sleep(20); SELECT 3 AS should_not_run".into(),
+            receiver,
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let active: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity WHERE pid <> pg_catalog.pg_backend_pid() AND state = 'active' AND query LIKE '%SELECT pg_sleep(20)%')")
+                    .fetch_one(&mut observer).await.unwrap();
+                if active { break; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("query begins before cancellation");
+        sender.send(true).unwrap();
+        let output = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("cancel completes promptly")
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.error.as_deref(), Some("Query cancelled."));
+        assert_eq!(output.statements.len(), 1);
+        assert_eq!(
+            output.statements[0].table.as_ref().unwrap().rows[0][0].as_deref(),
+            Some("1")
+        );
+        let active: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity WHERE pid <> pg_catalog.pg_backend_pid() AND state = 'active' AND query LIKE '%SELECT pg_sleep(20)%')")
+            .fetch_one(&mut observer).await.unwrap();
+        assert!(!active, "the server query must stop");
+        pool.close().await;
     }
 
     #[tokio::test]

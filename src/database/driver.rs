@@ -134,6 +134,15 @@ pub(crate) trait DatabaseConnection: Send + Sync {
         sql: String,
     ) -> BoxFuture<'a, Result<QueryOutput, String>>;
 
+    fn execute_sql_cancellable<'a>(
+        &'a self,
+        schema: String,
+        sql: String,
+        _cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> BoxFuture<'a, Result<QueryOutput, String>> {
+        self.execute_sql(schema, sql)
+    }
+
     /// Engines that do not support previews must return an explicit error.
     /// Return at most `PREVIEW_PAGE_SIZE + 1` rows; the extra row indicates a
     /// following page. Rows and any edit snapshot must share the same order.

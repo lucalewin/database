@@ -99,6 +99,7 @@ impl ManagedConnection {
         self.session.hypertable_details(schema, table).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn execute_sql(
         &self,
         schema: String,
@@ -108,6 +109,20 @@ impl ManagedConnection {
             return Err("SQL execution is unavailable on Production".into());
         }
         self.session.execute_sql(schema, sql).await
+    }
+
+    pub(crate) async fn execute_sql_cancellable(
+        &self,
+        schema: String,
+        sql: String,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<QueryOutput, String> {
+        if !self.tier.allows_execution() {
+            return Err("SQL execution is unavailable on Production".into());
+        }
+        self.session
+            .execute_sql_cancellable(schema, sql, cancel)
+            .await
     }
 
     #[cfg(test)]
