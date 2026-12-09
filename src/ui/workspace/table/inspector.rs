@@ -1,10 +1,14 @@
-use crate::ui::workspace::table::TableTab;
+use crate::{
+    database::table::EditValueKind,
+    ui::workspace::table::{TableTab, boolean_options},
+};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     dock::{BasePanel, Panel, PanelEvent},
-    input::{Input, InputState, Textarea, TextareaState},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    menu::{DropdownMenu as _, PopupMenuItem},
     table::TableSelection,
     tooltip::Tooltip,
 };
@@ -21,6 +25,8 @@ pub(crate) struct RowInspector {
     filter: Entity<InputState>,
     editor: Entity<TextareaState>,
     hide_nulls: bool,
+    validation_error: Option<String>,
+    _editor_subscription: Subscription,
     target: Option<WeakEntity<TableTab>>,
     target_id: Option<EntityId>,
     _target_subscription: Option<Subscription>,
@@ -31,12 +37,19 @@ impl RowInspector {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter columns"));
         let editor = cx.new(|cx| TextareaState::new(window, cx).rows(4));
+        let editor_subscription = cx.subscribe(&editor, |this, _, event, cx| {
+            if matches!(event, InputEvent::Change) && this.validation_error.take().is_some() {
+                cx.notify();
+            }
+        });
         let filter_subscription = cx.observe(&filter, |_, _, cx| cx.notify());
         Self {
             focus: cx.focus_handle(),
             filter,
             editor,
             hide_nulls: false,
+            validation_error: None,
+            _editor_subscription: editor_subscription,
             target: None,
             target_id: None,
             _target_subscription: None,
@@ -44,12 +57,26 @@ impl RowInspector {
         }
     }
 
+    fn preview_matches(&self, id: Option<EntityId>, cx: &App) -> bool {
+        id.is_some()
+            && self
+                .target
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .and_then(|tab| tab.read(cx).table.as_ref().map(Entity::entity_id))
+                == id
+    }
+
     fn begin_edit(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(table) = self.target.as_ref().and_then(WeakEntity::upgrade) else {
             return;
         };
-        let value = table.update(cx, |table, cx| table.begin_inspector_edit(row, col, cx));
+        let value = table.update(cx, |table, cx| {
+            let selected = table.table.as_ref().is_some_and(|state| matches!(state.read(cx).selection(), TableSelection::Cell(selected, _) | TableSelection::Row(selected) if selected == row));
+            selected.then(|| table.begin_inspector_edit(row, col, cx)).flatten()
+        });
         if let Some(value) = value {
+            self.validation_error = None;
             self.editor
                 .update(cx, |editor, cx| editor.set_value(value, window, cx));
             self.editor.focus_handle(cx).focus(window, cx);
@@ -58,16 +85,49 @@ impl RowInspector {
     }
 
     fn finish_edit(&mut self, value: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(table) = self.target.as_ref().and_then(WeakEntity::upgrade) {
-            table.update(cx, |table, cx| {
-                if table.edits.inspector_editing {
-                    table.stage_edit(value, window, cx);
-                }
-            });
+        let Some(table) = self.target.as_ref().and_then(WeakEntity::upgrade) else {
+            return;
+        };
+        let field = {
+            let tab = table.read(cx);
+            tab.edits.editing.and_then(|(_, col)| {
+                let state = tab.table.as_ref()?.read(cx);
+                let column = state.delegate().edit_snapshot.as_ref()?.columns.get(col)?;
+                Some((column.kind, column.nullable))
+            })
+        };
+        let Some((kind, nullable)) = field else {
+            return;
+        };
+        if let Err(message) = validate_inspector_value(kind, nullable, value.as_deref()) {
+            self.validation_error = Some(message.into());
+            cx.notify();
+            return;
         }
+        self.validation_error = None;
+        table.update(cx, |table, cx| {
+            if table.edits.inspector_editing {
+                table.stage_edit(value, window, cx);
+            }
+        });
+    }
+
+    fn stage_boolean(
+        &mut self,
+        row: usize,
+        col: usize,
+        value: Option<&'static str>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(table) = self.target.as_ref().and_then(WeakEntity::upgrade) else {
+            return;
+        };
+        table.update(cx, |table, cx| table.stage_boolean_at(row, col, value, cx));
     }
 
     fn cancel_edit(&mut self, cx: &mut Context<Self>) {
+        self.validation_error = None;
         if let Some(table) = self.target.as_ref().and_then(WeakEntity::upgrade) {
             table.update(cx, |table, cx| table.cancel_inspector_edit(cx));
         }
@@ -126,11 +186,13 @@ impl Render for RowInspector {
         let mut selected_row = None;
         let mut row_label = None;
         let mut editing = None;
+        let mut preview_id = None;
         let tab = self.target.as_ref().and_then(WeakEntity::upgrade);
         if let Some(tab) = tab.as_ref()
             && let Some(table) = &tab.read(cx).table
         {
             let tab = tab.read(cx);
+            preview_id = Some(table.entity_id());
             editing = tab
                 .edits
                 .inspector_editing
@@ -180,6 +242,12 @@ impl Render for RowInspector {
                     } else {
                         None
                     };
+                    let column_edit = delegate
+                        .edit_snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.columns.get(col));
+                    let kind = column_edit.map_or(EditValueKind::Other, |column| column.kind);
+                    let nullable = column_edit.is_some_and(|column| column.nullable);
                     let editable = !tab.edits.applying
                         && !tab.edits.outcome_unknown
                         && tab.preview_load.target.is_none()
@@ -198,6 +266,8 @@ impl Render for RowInspector {
                         default,
                         old,
                         editable,
+                        kind,
+                        nullable,
                     ));
                 }
             }
@@ -273,9 +343,22 @@ impl Render for RowInspector {
                             .child("No matching columns")
                     })
                     .children(fields.into_iter().map(
-                        |(row, col, name, type_info, value, default, old, editable)| {
+                        |(
+                            row,
+                            col,
+                            name,
+                            type_info,
+                            value,
+                            default,
+                            old,
+                            editable,
+                            kind,
+                            nullable,
+                        )| {
                             let details = type_info.as_ref().map(|(_, details)| details.clone());
                             let editing_field = editing == Some((row, col));
+                            let source_id = self.target_id;
+                            let source_preview = preview_id;
                             let label = div()
                                 .id(format!("inspector-column-{name}"))
                                 .flex()
@@ -298,22 +381,72 @@ impl Render for RowInspector {
                                     })
                                 })
                                 .child(div().flex_1())
-                                .when(editable && editing.is_none(), |label| {
-                                    label.child(
-                                        Button::new(format!("edit-inspector-field-{name}"))
-                                            .xsmall()
-                                            .ghost()
-                                            .icon(IconName::Pencil)
-                                            .accessibility_label(format!("Edit {name}"))
-                                            .tooltip(format!("Edit {name}"))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.begin_edit(row, col, window, cx)
-                                            })),
-                                    )
-                                });
+                                .when(
+                                    editable && editing.is_none() && kind != EditValueKind::Boolean,
+                                    |label| {
+                                        label.child(
+                                            Button::new(format!("edit-inspector-field-{name}"))
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::Pencil)
+                                                .accessibility_label(format!("Edit {name}"))
+                                                .tooltip(format!("Edit {name}"))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        if this.target_id == source_id
+                                                            && this
+                                                                .preview_matches(source_preview, cx)
+                                                        {
+                                                            this.begin_edit(row, col, window, cx);
+                                                        }
+                                                    },
+                                                )),
+                                        )
+                                    },
+                                );
                             let text = inspector_value(value.as_deref(), default);
-                            let mut value_column = div().min_w_0().when(!editing_field, |view| {
-                                view.child(
+                            let mut value_column = div().min_w_0();
+                            if kind == EditValueKind::Boolean && editable && editing.is_none() {
+                                let options = boolean_options(nullable, value.as_deref(), default);
+                                let panel = cx.entity().downgrade();
+                                let target_id = self.target_id;
+                                value_column = value_column.child(
+                                    Button::new(format!("inspector-boolean-{name}"))
+                                        .small()
+                                        .outline()
+                                        .label(text.clone())
+                                        .dropdown_caret(true)
+                                        .accessibility_label(format!("Set {name}"))
+                                        .dropdown_menu(move |mut menu, _, _| {
+                                            for (label, choice, checked) in options.iter().copied()
+                                            {
+                                                let panel = panel.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(label)
+                                                        .checked(checked)
+                                                        .on_click(move |_, window, cx| {
+                                                            let _ =
+                                                                panel.update(cx, |panel, cx| {
+                                                                    if panel.target_id == target_id
+                                                                        && panel.preview_matches(
+                                                                            source_preview,
+                                                                            cx,
+                                                                        )
+                                                                    {
+                                                                        panel.stage_boolean(
+                                                                            row, col, choice,
+                                                                            window, cx,
+                                                                        );
+                                                                    }
+                                                                });
+                                                        }),
+                                                );
+                                            }
+                                            menu
+                                        }),
+                                );
+                            } else if !editing_field {
+                                value_column = value_column.child(
                                     div()
                                         .text_sm()
                                         .whitespace_normal()
@@ -321,8 +454,8 @@ impl Render for RowInspector {
                                             value.text_color(cx.theme().muted_foreground)
                                         })
                                         .child(text),
-                                )
-                            });
+                                );
+                            }
                             if editing_field {
                                 value_column = value_column.child(
                                     div()
@@ -365,6 +498,7 @@ impl Render for RowInspector {
                                                         .ghost()
                                                         .label("NULL")
                                                         .tooltip("Set SQL NULL")
+                                                        .disabled(!nullable)
                                                         .on_click(cx.listener(
                                                             |this, _, window, cx| {
                                                                 this.finish_edit(None, window, cx)
@@ -381,6 +515,14 @@ impl Render for RowInspector {
                                                         })),
                                                 ),
                                         ),
+                                );
+                            }
+                            if editing_field && let Some(error) = &self.validation_error {
+                                value_column = value_column.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().danger)
+                                        .child(error.clone()),
                                 );
                             }
                             if let Some(old) = old {
@@ -410,6 +552,20 @@ impl Render for RowInspector {
     }
 }
 
+fn validate_inspector_value(
+    kind: EditValueKind,
+    nullable: bool,
+    value: Option<&str>,
+) -> Result<(), &'static str> {
+    match value {
+        None if !nullable => Err("This column does not allow NULL."),
+        Some(value) if kind == EditValueKind::Uuid && uuid::Uuid::parse_str(value).is_err() => {
+            Err("Enter a valid UUID.")
+        }
+        _ => Ok(()),
+    }
+}
+
 fn inspector_value(value: Option<&str>, default: bool) -> String {
     if default {
         "DEFAULT".to_owned()
@@ -424,7 +580,34 @@ fn inspector_value(value: Option<&str>, default: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::ui::workspace::table::inspector::inspector_value;
+    use crate::database::table::EditValueKind;
+    use crate::ui::workspace::table::inspector::{inspector_value, validate_inspector_value};
+
+    #[test]
+    fn validates_uuid_and_nullable_values_before_staging() {
+        assert!(
+            validate_inspector_value(
+                EditValueKind::Uuid,
+                false,
+                Some("550e8400-e29b-41d4-a716-446655440000")
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            validate_inspector_value(EditValueKind::Uuid, true, Some("not-a-uuid")),
+            Err("Enter a valid UUID.")
+        );
+        assert_eq!(
+            validate_inspector_value(EditValueKind::Uuid, true, Some("")),
+            Err("Enter a valid UUID.")
+        );
+        assert!(validate_inspector_value(EditValueKind::Uuid, true, None).is_ok());
+        assert_eq!(
+            validate_inspector_value(EditValueKind::Boolean, false, None),
+            Err("This column does not allow NULL.")
+        );
+        assert!(validate_inspector_value(EditValueKind::Other, false, Some("")).is_ok());
+    }
 
     #[test]
     fn displays_null_empty_default_and_multiline_values_distinctly() {

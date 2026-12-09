@@ -91,11 +91,21 @@ pub(crate) struct PreviewSort {
     pub(crate) descending: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum EditValueKind {
+    #[default]
+    Other,
+    Boolean,
+    Uuid,
+}
+
 #[derive(Clone)]
 pub(crate) struct EditColumn {
     pub(crate) name: String,
     pub(crate) editable: bool,
     pub(crate) has_default: bool,
+    pub(crate) nullable: bool,
+    pub(crate) kind: EditValueKind,
 }
 
 #[derive(Clone)]
@@ -223,6 +233,29 @@ impl StagedEdits {
             self.inserted.remove(row - original_count);
         }
     }
+    pub(crate) fn invalid_uuid(&self, snapshot: &EditSnapshot) -> Option<(usize, usize)> {
+        let invalid = |col: usize, value: &Option<String>| {
+            snapshot
+                .columns
+                .get(col)
+                .is_some_and(|column| column.kind == EditValueKind::Uuid)
+                && value
+                    .as_ref()
+                    .is_some_and(|value| uuid::Uuid::parse_str(value).is_err())
+        };
+        self.iter()
+            .find_map(|((row, col), value)| invalid(col, value).then_some((row, col)))
+            .or_else(|| {
+                self.inserted.iter().enumerate().find_map(|(row, values)| {
+                    values.iter().enumerate().find_map(|(col, value)| {
+                        value.as_ref().and_then(|value| {
+                            invalid(col, value).then_some((snapshot.rows.len() + row, col))
+                        })
+                    })
+                })
+            })
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = ((usize, usize), &Option<String>)> {
         self.values.iter().map(|(key, value)| (*key, value))
     }
@@ -241,12 +274,47 @@ mod row_tests {
     use crate::database::table::{EditColumn, EditRow, EditSnapshot, StagedEdits};
 
     #[test]
+    fn uuid_preflight_checks_existing_and_new_rows() {
+        use crate::database::table::EditValueKind;
+        let snapshot = EditSnapshot::new(
+            vec![EditColumn {
+                name: "id".into(),
+                editable: true,
+                has_default: false,
+                nullable: true,
+                kind: EditValueKind::Uuid,
+            }],
+            vec![EditRow {
+                originals: vec![None],
+            }],
+            (),
+        );
+        let mut edits = StagedEdits::default();
+        assert!(edits.stage(&snapshot, 0, 0, Some("invalid".into())));
+        assert_eq!(edits.invalid_uuid(&snapshot), Some((0, 0)));
+        assert!(edits.stage(
+            &snapshot,
+            0,
+            0,
+            Some("550e8400-e29b-41d4-a716-446655440000".into())
+        ));
+        edits.add_row(vec![None]);
+        assert_eq!(edits.invalid_uuid(&snapshot), None);
+        assert!(edits.stage(&snapshot, 1, 0, Some("invalid".into())));
+        assert_eq!(edits.invalid_uuid(&snapshot), Some((1, 0)));
+        assert!(edits.stage(&snapshot, 1, 0, None));
+        assert_eq!(edits.invalid_uuid(&snapshot), None);
+    }
+
+    #[test]
     fn row_changes_keep_defaults_nulls_and_original_indices_distinct() {
         let snapshot = EditSnapshot::new(
             vec![EditColumn {
                 name: "value".into(),
                 editable: true,
                 has_default: false,
+                nullable: true,
+                kind: crate::database::table::EditValueKind::Other,
             }],
             vec![EditRow {
                 originals: vec![Some("original".into())],

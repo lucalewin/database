@@ -192,6 +192,8 @@ mod tests {
                 name: "sensors".into(),
                 editable: true,
                 has_default: false,
+                nullable: true,
+                kind: crate::database::table::EditValueKind::Other,
             }],
             vec![
                 EditRow {
@@ -260,11 +262,15 @@ mod tests {
                     name: "a".into(),
                     editable: true,
                     has_default: false,
+                    nullable: true,
+                    kind: crate::database::table::EditValueKind::Other,
                 },
                 EditColumn {
                     name: "b".into(),
                     editable: false,
                     has_default: false,
+                    nullable: true,
+                    kind: crate::database::table::EditValueKind::Other,
                 },
             ],
             vec![

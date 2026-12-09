@@ -90,7 +90,7 @@ Rendering details:
 - Workspace owns a retained row inspector panel in the collapsible, resizable right dock. The active table tab binds itself to the inspector through its dock activation callbacks; switching away or closing the tab clears that binding. The panel owns its filter and hide-NULL state and observes the bound table so it follows selection and staged changes.
 - Inspector editing uses its own retained multiline editor and explicit Stage/NULL/Cancel actions, while sharing the table tab’s pending-edit and staged-change workflow. Inline grid editing continues to use the single-line editor. Inspector editing must block apply/refresh/close until staged or cancelled.
 - Inspector type information comes from session metadata only while the table target matches the active connection, database, and schema.
-- Keep SQL NULL, an empty string, and a new row’s database DEFAULT distinct in the inspector.
+- Keep SQL NULL, an empty string, and a new row’s database DEFAULT distinct in the inspector. PostgreSQL built-in booleans use nullable-aware menus in the grid and inspector, and UUIDs are validated in the inspector; UUID edits from any table workflow are checked before applying. Type decisions use the qualified type in the edit snapshot, not an unqualified display name.
 
 ## Cell editing
 

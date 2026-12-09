@@ -2,9 +2,10 @@ use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::{App, Context, Focusable as _, Window};
 use std::time::Instant;
 
-use crate::database::table::ApplyError;
+use crate::database::table::{ApplyError, EditValueKind};
 use crate::session::RequestKind;
 use crate::ui::workspace::table::TableTab;
+use gpui_kit::component::table::TableSelection;
 
 #[derive(Default)]
 pub(crate) struct EditWorkflow {
@@ -83,6 +84,41 @@ impl TableTab {
         self.editor.focus_handle(cx).focus(window, cx);
         self.error = None;
         cx.notify();
+    }
+
+    pub(crate) fn stage_boolean_at(
+        &mut self,
+        row: usize,
+        col: usize,
+        value: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.edits.applying
+            || self.edits.outcome_unknown
+            || self.edits.editing.is_some()
+            || self.preview_load.target.is_some()
+        {
+            return;
+        }
+        if value.is_some_and(|value| !matches!(value, "true" | "false")) {
+            return;
+        }
+        let Some(table) = &self.table else {
+            return;
+        };
+        let staged = table.update(cx, |table, cx| {
+            let selected = matches!(table.selection(), TableSelection::Cell(selected, _) | TableSelection::Row(selected) if selected == row);
+            let delegate = table.delegate_mut();
+            let Some(snapshot) = &delegate.edit_snapshot else { return false; };
+            if !selected || delegate.edits.deleted.contains(&row) || snapshot.columns.get(col).is_none_or(|column| !column.editable || column.kind != EditValueKind::Boolean || (value.is_none() && !column.nullable)) { return false; }
+            let staged = delegate.edits.stage(snapshot, row, col, value.map(str::to_owned));
+            if staged { cx.notify(); }
+            staged
+        });
+        if staged {
+            self.error = None;
+            cx.notify();
+        }
     }
 
     pub(crate) fn begin_inspector_edit(
@@ -301,6 +337,15 @@ impl TableTab {
         };
         let edits = delegate.edits.clone();
         if edits.is_empty() {
+            return;
+        }
+        if let Some((row, col)) = edits.invalid_uuid(&snapshot) {
+            self.error = Some(format!(
+                "Row {} · {}: enter a valid UUID before applying.",
+                row + 1,
+                snapshot.columns[col].name
+            ));
+            cx.notify();
             return;
         }
         self.edits.applying = true;

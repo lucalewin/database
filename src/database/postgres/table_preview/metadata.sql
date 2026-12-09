@@ -13,6 +13,7 @@ SELECT pg_catalog.json_build_object(
             'name', a.attname::text, 'type_schema', n.nspname::text, 'type_name', t.typname::text,
             'writable', a.attgenerated = '' AND a.attidentity = '',
             'has_default', a.atthasdef OR t.typdefaultbin IS NOT NULL,
+            'nullable', NOT a.attnotnull,
             'primary_key', EXISTS (SELECT 1 FROM pg_catalog.pg_index pk
                     WHERE pk.indrelid = a.attrelid AND pk.indisprimary
                       AND pk.indisvalid AND a.attnum = ANY(pk.indkey))

@@ -155,6 +155,29 @@ impl TableTab {
     }
 }
 
+pub(crate) fn boolean_options(
+    nullable: bool,
+    value: Option<&str>,
+    default: bool,
+) -> Vec<(&'static str, Option<&'static str>, bool)> {
+    let mut options = vec![
+        (
+            "True",
+            Some("true"),
+            !default && matches!(value, Some("true" | "t")),
+        ),
+        (
+            "False",
+            Some("false"),
+            !default && matches!(value, Some("false" | "f")),
+        ),
+    ];
+    if nullable {
+        options.push(("NULL", None, !default && value.is_none()));
+    }
+    options
+}
+
 pub(crate) fn remap_selection(selection: TableSelection, from: usize, to: usize) -> TableSelection {
     let remap = |index| {
         if index == from {

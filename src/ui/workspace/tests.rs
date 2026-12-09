@@ -382,6 +382,8 @@ fn deleting_a_reversed_selection_stages_originals_and_removes_new_rows() {
             name: "value".into(),
             editable: true,
             has_default: false,
+            nullable: true,
+            kind: crate::database::table::EditValueKind::Other,
         }],
         vec![
             EditRow {
@@ -427,16 +429,22 @@ fn duplicating_a_range_preserves_order_and_uses_server_defaults() {
                 name: "id".into(),
                 editable: true,
                 has_default: true,
+                nullable: true,
+                kind: crate::database::table::EditValueKind::Other,
             },
             EditColumn {
                 name: "value".into(),
                 editable: true,
                 has_default: false,
+                nullable: true,
+                kind: crate::database::table::EditValueKind::Other,
             },
             EditColumn {
                 name: "generated".into(),
                 editable: false,
                 has_default: true,
+                nullable: true,
+                kind: crate::database::table::EditValueKind::Other,
             },
         ],
         vec![
@@ -497,4 +505,25 @@ fn duplicating_a_range_preserves_order_and_uses_server_defaults() {
         Some(4)
     );
     assert_eq!(delegate.edits.inserted[2][1], Some(Some("edited".into())));
+}
+
+#[test]
+fn boolean_menus_respect_nullability_and_default_values() {
+    use crate::ui::workspace::table::boolean_options;
+    assert_eq!(
+        boolean_options(false, Some("true"), false),
+        vec![
+            ("True", Some("true"), true),
+            ("False", Some("false"), false)
+        ]
+    );
+    assert_eq!(
+        boolean_options(true, None, false).last(),
+        Some(&("NULL", None, true))
+    );
+    assert!(
+        boolean_options(true, None, true)
+            .iter()
+            .all(|(_, _, checked)| !checked)
+    );
 }

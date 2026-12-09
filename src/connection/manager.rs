@@ -349,6 +349,8 @@ mod tests {
                         name: "value".into(),
                         editable: true,
                         has_default: false,
+                        nullable: true,
+                        kind: crate::database::table::EditValueKind::Other,
                     }],
                     vec![crate::database::table::EditRow {
                         originals: vec![Some("old".into())],

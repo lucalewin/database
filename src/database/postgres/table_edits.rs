@@ -4,7 +4,7 @@ use sqlx::{AssertSqlSafe, PgPool, Postgres, QueryBuilder};
 
 use crate::database::table::{
     ApplyError, EditColumn as SharedEditColumn, EditRow as SharedEditRow,
-    EditSnapshot as SharedEditSnapshot, StagedEdits,
+    EditSnapshot as SharedEditSnapshot, EditValueKind, StagedEdits,
 };
 
 use super::table_preview::quote_identifier;
@@ -15,6 +15,7 @@ pub(crate) struct EditColumn {
     pub name: String,
     pub editable_type: Option<String>,
     pub has_default: bool,
+    pub nullable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +44,12 @@ impl EditSnapshot {
                 name: column.name.clone(),
                 editable: column.editable_type.is_some(),
                 has_default: column.has_default,
+                nullable: column.nullable,
+                kind: match column.editable_type.as_deref() {
+                    Some("\"pg_catalog\".\"bool\"") => EditValueKind::Boolean,
+                    Some("\"pg_catalog\".\"uuid\"") => EditValueKind::Uuid,
+                    _ => EditValueKind::Other,
+                },
             })
             .collect();
         let rows = self
@@ -288,7 +295,7 @@ mod tests {
             .await
             .unwrap();
         let result = AssertUnwindSafe(async {
-            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TABLE {schema}.\"edit test\" (id int PRIMARY KEY, \"str\"\"col\" text, n int, g int GENERATED ALWAYS AS (n + 1) STORED)"))).execute(&pool).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TABLE {schema}.\"edit test\" (id int PRIMARY KEY, \"str\"\"col\" text, n int, g int GENERATED ALWAYS AS (n + 1) STORED, flag boolean NOT NULL DEFAULT false, external_id uuid)"))).execute(&pool).await.unwrap();
             sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {schema}.\"edit test\" (id, \"str\"\"col\", n) VALUES (1, 'one', 1), (2, 'two', 2)"))).execute(&pool).await.unwrap();
             let connection = test_connection(
                 "integration",
@@ -305,6 +312,10 @@ mod tests {
             assert_eq!(native.keys, ["id"]);
             assert!(snapshot.columns[0].editable);
             assert!(!snapshot.columns[3].editable);
+            assert_eq!(snapshot.columns[4].kind, crate::database::table::EditValueKind::Boolean);
+            assert!(!snapshot.columns[4].nullable);
+            assert_eq!(snapshot.columns[5].kind, crate::database::table::EditValueKind::Uuid);
+            assert!(snapshot.columns[5].nullable);
             let first = native
                 .rows
                 .iter()
@@ -402,6 +413,36 @@ mod tests {
     }
 
     #[test]
+    fn inspector_types_use_qualified_postgresql_types_and_nullability() {
+        use crate::database::table::EditValueKind;
+        let columns = [
+            ("\"pg_catalog\".\"bool\"", false),
+            ("\"pg_catalog\".\"uuid\"", true),
+            ("\"custom\".\"uuid\"", true),
+        ]
+        .into_iter()
+        .map(|(data_type, nullable)| EditColumn {
+            name: data_type.into(),
+            editable_type: Some(data_type.into()),
+            has_default: false,
+            nullable,
+        })
+        .collect();
+        let snapshot = EditSnapshot {
+            relation: 1,
+            columns,
+            keys: vec![],
+            rows: vec![],
+        }
+        .into_shared();
+        assert_eq!(snapshot.columns[0].kind, EditValueKind::Boolean);
+        assert!(!snapshot.columns[0].nullable);
+        assert_eq!(snapshot.columns[1].kind, EditValueKind::Uuid);
+        assert!(snapshot.columns[1].nullable);
+        assert_eq!(snapshot.columns[2].kind, EditValueKind::Other);
+    }
+
+    #[test]
     fn staging_tracks_originals_and_distinguishes_null() {
         let snapshot = EditSnapshot {
             relation: 1,
@@ -409,6 +450,7 @@ mod tests {
                 name: "value".into(),
                 editable_type: Some("\"pg_catalog\".\"text\"".into()),
                 has_default: false,
+                nullable: true,
             }],
             keys: vec!["id".into()],
             rows: vec![EditRow {
@@ -438,11 +480,13 @@ mod tests {
                     name: "value".into(),
                     editable_type: Some("\"pg_catalog\".\"text\"".into()),
                     has_default: false,
+                    nullable: true,
                 },
                 EditColumn {
                     name: "id".into(),
                     editable_type: None,
                     has_default: false,
+                    nullable: true,
                 },
             ],
             keys: vec!["id".into()],
