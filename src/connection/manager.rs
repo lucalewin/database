@@ -163,6 +163,7 @@ impl ManagedConnection {
             }
         } else {
             page.snapshot = None;
+            page.read_only_reason = Some("Production connections are read-only.".into());
         }
         Ok(page)
     }
@@ -358,6 +359,7 @@ mod tests {
                 Ok(PreviewPage {
                     preview,
                     snapshot: Some(snapshot),
+                    read_only_reason: None,
                     offset: 0,
                     next_cursor: None,
                     stable_order: false,
@@ -449,6 +451,7 @@ mod tests {
                             rows: vec![],
                         },
                         snapshot: None,
+                        read_only_reason: None,
                         offset: 0,
                         next_cursor: Some(PreviewCursor::new(42_u32)),
                         stable_order: true,
@@ -557,6 +560,14 @@ mod tests {
                 .unwrap()
                 .1
                 .is_none()
+        );
+        let page = production
+            .preview_table_with_request("public", "example", PreviewRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            page.read_only_reason.as_deref(),
+            Some("Production connections are read-only.")
         );
         assert_eq!(flags.load(Ordering::SeqCst), 1);
         assert!(

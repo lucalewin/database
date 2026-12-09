@@ -488,6 +488,7 @@ fn duplicating_a_range_preserves_order_and_uses_server_defaults() {
         ]
     );
     assert_eq!(delegate.cell_text_at(2, 1), "DEFAULT");
+    assert_eq!(delegate.cell_label_at(2, 0), "Row 3 · staged for insertion");
     delegate.edits.deleted.insert(0);
     delegate.begin_selection((0, 2), false);
     delegate.extend_selection((1, 2));

@@ -33,8 +33,18 @@ pub(crate) struct PreviewMetadata {
 }
 
 impl PreviewMetadata {
-    pub(crate) fn edit_metadata(&self) -> Result<Option<EditableMetadata>, String> {
+    pub(crate) fn read_only_reason(&self) -> Option<&'static str> {
         if self.relation_kind.as_deref() != Some("r") {
+            Some("Editing this kind of PostgreSQL relation is not supported.")
+        } else if !self.columns.iter().any(|column| column.primary_key) {
+            Some("This table has no primary key; editing requires a primary key.")
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn edit_metadata(&self) -> Result<Option<EditableMetadata>, String> {
+        if self.read_only_reason().is_some() {
             return Ok(None);
         }
         let keys = self
@@ -43,9 +53,6 @@ impl PreviewMetadata {
             .filter(|column| column.primary_key)
             .map(|column| column.name.clone())
             .collect::<Vec<_>>();
-        if keys.is_empty() {
-            return Ok(None);
-        }
         let columns = self
             .columns
             .iter()
@@ -95,7 +102,7 @@ mod tests {
 
     #[test]
     fn shared_metadata_keeps_qualified_types_and_generated_columns_read_only() {
-        let metadata: PreviewMetadata = serde_json::from_str(r#"{
+        let mut metadata: PreviewMetadata = serde_json::from_str(r#"{
             "matches_relation": true,
             "relation_kind": "r",
             "columns": [
@@ -108,6 +115,7 @@ mod tests {
         }"#).unwrap();
         let (columns, keys) = metadata.edit_metadata().unwrap().unwrap();
         assert_eq!(keys, ["id"]);
+        assert_eq!(metadata.read_only_reason(), None);
         assert_eq!(
             columns[0].editable_type.as_deref(),
             Some("\"pg_catalog\".\"int4\"")
@@ -119,5 +127,15 @@ mod tests {
             columns[2].editable_type.as_deref(),
             Some("\"some schema\".\"a\"\"b\"")
         );
+        metadata.columns[0].primary_key = false;
+        assert!(
+            metadata
+                .read_only_reason()
+                .unwrap()
+                .contains("no primary key")
+        );
+        assert!(metadata.edit_metadata().unwrap().is_none());
+        metadata.relation_kind = Some("p".into());
+        assert!(metadata.read_only_reason().unwrap().contains("relation"));
     }
 }

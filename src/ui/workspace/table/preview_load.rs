@@ -282,6 +282,7 @@ impl TableTab {
                             this.page_cursors.insert(offset.saturating_add(PREVIEW_PAGE_SIZE as u64), cursor);
                         }
                         this.stable_order = page.stable_order;
+                        this.read_only_reason = page.read_only_reason;
                         this.request = request;
                         if let Some(filter) = &mut this.request.time_filter { filter.end_millis = page.time_filter_end; }
                         this.request.offset = offset;

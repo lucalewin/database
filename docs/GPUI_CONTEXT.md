@@ -81,6 +81,8 @@ Rendering details:
 - Column auto-width measures `single_line_display` and is capped only for initial width; users can resize beyond the initial cap.
 - Selection uses `cx.theme().table_active`, configured as blue `#6aa8db` in `themes/db-viewer-dark.json` (the theme loader clamps selection opacity).
 - A selected cell renders an absolute inner surface over `table_cell_padding()` so adjacent selected columns have one continuous fill with no padding gap.
+- Staged inserts and deletes use semantic success/danger row markers; edited cells use a warning underline. Selection remains visible over staged row backgrounds.
+- A preview without an edit snapshot exposes a read-only explanation supplied by the backend or connection capability boundary.
 - Do not use raw selection colors in application code; use the theme token.
 
 ## Cell editing

@@ -109,6 +109,11 @@ pub(crate) async fn load_preview(
     } else {
         None
     };
+    let read_only_reason = if allow_editing {
+        metadata.read_only_reason().map(str::to_owned)
+    } else {
+        None
+    };
     let expressions = columns
         .iter()
         .zip(&spatial_columns)
@@ -421,6 +426,7 @@ pub(crate) async fn load_preview(
     Ok(PreviewPage {
         preview: TablePreview { columns, rows },
         snapshot: edit.map(EditSnapshot::into_shared),
+        read_only_reason,
         offset: offset as u64,
         next_cursor,
         stable_order: !cursor_columns.is_empty()

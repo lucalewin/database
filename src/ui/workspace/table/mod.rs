@@ -58,6 +58,7 @@ pub(crate) struct TableTab {
     request: PreviewRequest,
     page_cursors: BTreeMap<u64, PreviewCursor>,
     stable_order: bool,
+    read_only_reason: Option<String>,
     has_more: bool,
     column_count: usize,
     error: Option<String>,
@@ -134,6 +135,7 @@ impl TableTab {
             request: PreviewRequest::default(),
             page_cursors: BTreeMap::new(),
             stable_order: true,
+            read_only_reason: None,
             has_more: false,
             column_count: 0,
             error: None,
@@ -435,8 +437,7 @@ impl Render for TableTab {
                     .child(Button::new("add-row").small().ghost().icon(IconName::Plus).accessibility_label("Add row").tooltip("Add row").disabled(!can_add || self.edits.editing.is_some() || self.edits.applying || self.edits.outcome_unknown || self.preview_load.target.is_some()).on_click(cx.listener(|this, _, _, cx| this.add_row(false, cx))))
                     .child(Button::new("remove-row").small().ghost().icon(IconName::Minus).accessibility_label("Delete selected rows").tooltip("Delete selected rows").disabled(!can_add || !row_available || self.edits.editing.is_some() || self.edits.applying || self.edits.outcome_unknown || self.preview_load.target.is_some()).on_click(cx.listener(|this, _, _, cx| this.remove_row(cx))))
                     .child(Button::new("duplicate-row").small().ghost().icon(IconName::CopyPlus).accessibility_label("Duplicate selected rows").tooltip("Duplicate selected rows (Ctrl+D)").disabled(!can_add || !row_available || self.edits.editing.is_some() || self.edits.applying || self.edits.outcome_unknown || self.preview_load.target.is_some()).on_click(cx.listener(|this, _, _, cx| this.add_row(true, cx))))
-                    .when(change_count > 0 || self.edits.editing.is_some(), |bar| {
-                        bar.child(
+                    .child(
                             Button::new("apply-edits")
                                 .small()
                                 .success()
@@ -469,7 +470,7 @@ impl Render for TableTab {
                                     this.discard_edits(window, cx)
                                 })),
                         )
-                        .child(
+                    .when(change_count > 0, |bar| bar.child(
                             Popover::new("staged-changes")
                                 .trigger(Button::new("review-staged-changes").small().ghost().label(format!("{change_count} staged")).tooltip("Review staged changes"))
                                 .content(move |_, _, _| {
@@ -477,7 +478,13 @@ impl Render for TableTab {
                                         .child("Staged changes (not yet applied)")
                                         .children(changes.iter().cloned().map(|change| div().child(change)))
                                 }),
-                        )
+                        ))
+                    .when(table.is_some() && !can_add && self.preview_load.target.is_none(), |bar| {
+                        let reason = self.read_only_reason.as_deref().unwrap_or("Editing is unavailable; reload the table to try again.");
+                        let reason = reason.to_owned();
+                        bar.child(Popover::new("table-read-only-details")
+                            .trigger(Button::new("table-read-only").small().ghost().label("Read-only").accessibility_label("Why this preview is read-only").tooltip(reason.clone()))
+                            .content(move |_, _, _| div().max_w_80().text_sm().child(reason.clone())))
                     })
                     .when(self.edits.applying, |this| this.child("Applying…"))
                     .child(div().flex_1())

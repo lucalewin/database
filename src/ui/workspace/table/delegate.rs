@@ -280,10 +280,20 @@ impl WorkspaceTableDelegate {
         }
     }
 
+    fn is_inserted(&self, row: usize) -> bool {
+        self.edit_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| row >= snapshot.rows.len() && row < self.rows.len())
+    }
+
     pub(crate) fn cell_label_at(&self, row_ix: usize, col_ix: usize) -> String {
         match col_ix.checked_sub(1) {
             None if self.edits.deleted.contains(&row_ix) => format!(
                 "Row {} · staged for deletion",
+                self.row_offset + row_ix as u64 + 1
+            ),
+            None if self.is_inserted(row_ix) => format!(
+                "Row {} · staged for insertion",
                 self.row_offset + row_ix as u64 + 1
             ),
             None => format!("Row {}", self.row_offset + row_ix as u64 + 1),
@@ -427,8 +437,13 @@ impl TableDelegate for WorkspaceTableDelegate {
                 .w_full()
                 .text_right()
                 .text_color(cx.theme().muted_foreground)
+                .when(self.is_inserted(row_ix), |row| {
+                    row.border_l_2().border_color(cx.theme().success)
+                })
                 .when(self.edits.deleted.contains(&row_ix), |row| {
                     row.bg(cx.theme().muted)
+                        .border_l_2()
+                        .border_color(cx.theme().danger)
                 })
                 .on_click(cx.listener(move |table, _, _, cx| {
                     cx.stop_propagation();
@@ -534,13 +549,16 @@ impl TableDelegate for WorkspaceTableDelegate {
                     .py(padding.top)
                     .min_w_0()
                     .truncate()
+                    .when(self.is_inserted(row_ix), |cell| {
+                        cell.bg(cx.theme().success.opacity(0.08))
+                    })
                     .when(self.edits.deleted.contains(&row_ix), |cell| {
                         cell.bg(cx.theme().muted)
                             .text_color(cx.theme().muted_foreground)
                     })
                     .when(selected, |cell| cell.bg(cx.theme().table_active))
                     .when(staged, |cell| {
-                        cell.border_b_1().border_color(cx.theme().primary)
+                        cell.border_b_1().border_color(cx.theme().warning)
                     })
                     .when(value.is_none(), |cell| {
                         cell.text_color(cx.theme().muted_foreground)

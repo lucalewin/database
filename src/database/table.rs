@@ -20,6 +20,7 @@ pub(crate) const PREVIEW_PAGE_SIZE: usize = 500;
 pub(crate) struct PreviewPage {
     pub(crate) preview: TablePreview,
     pub(crate) snapshot: Option<EditSnapshot>,
+    pub(crate) read_only_reason: Option<String>,
     pub(crate) offset: u64,
     pub(crate) next_cursor: Option<PreviewCursor>,
     pub(crate) stable_order: bool,

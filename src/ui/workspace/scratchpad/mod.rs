@@ -34,7 +34,10 @@ use autocomplete::{SqlCompletionCatalog, SqlCompletionProvider};
 mod autocomplete;
 mod statement;
 
-actions!(scratchpad, [RunSql, RunAllSql, ShowSqlCompletions]);
+actions!(
+    scratchpad,
+    [RunSql, RunAllSql, CancelSql, ShowSqlCompletions]
+);
 
 #[derive(Clone, Copy)]
 enum RunMode {
@@ -45,6 +48,8 @@ enum RunMode {
 pub(crate) fn init_scratchpad(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-enter", RunSql, Some("SqlScratchpad")),
+        KeyBinding::new("ctrl-.", CancelSql, Some("SqlScratchpad")),
+        KeyBinding::new("cmd-.", CancelSql, Some("SqlScratchpad")),
         KeyBinding::new("ctrl-shift-enter", RunAllSql, Some("SqlScratchpad")),
         KeyBinding::new("ctrl-space", ShowSqlCompletions, Some("SqlScratchpad")),
     ]);
@@ -492,8 +497,17 @@ impl Render for SqlScratchpad {
             ""
         };
         div().key_context("SqlScratchpad")
+            .capture_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if this.running && event.keystroke.key == "."
+                    && (modifiers.control || modifiers.platform) && !modifiers.shift && !modifiers.alt {
+                    this.cancel_query(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, _: &RunSql, window, cx| this.run(RunMode::Statement, window, cx)))
             .on_action(cx.listener(|this, _: &RunAllSql, window, cx| this.run(RunMode::All, window, cx)))
+            .on_action(cx.listener(|this, _: &CancelSql, _, cx| this.cancel_query(cx)))
             .on_action(cx.listener(|this, _: &ShowSqlCompletions, window, cx| {
                 this.editor
                     .update(cx, |editor, cx| editor.show_completions(window, cx));
@@ -513,7 +527,7 @@ impl Render for SqlScratchpad {
                                 .disabled(disabled).on_click(cx.listener(|this, _, window, cx| this.run(RunMode::All, window, cx))))
                             .child(Button::new("cancel-sql").small().danger().icon(IconName::Square)
                                 .accessibility_label("Cancel running query")
-                                .tooltip("Cancel running query")
+                                .tooltip("Cancel running query (Ctrl+.)")
                                 .disabled(!self.running || self.cancelling)
                                 .on_click(cx.listener(|this, _, _, cx| this.cancel_query(cx))))
                             .child(div().flex_1())
