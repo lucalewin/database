@@ -1,6 +1,7 @@
 pub(crate) mod delegate;
 mod edits;
 mod hypertable_details;
+pub(crate) mod inspector;
 mod paste;
 mod preview_load;
 mod sizing;
@@ -8,7 +9,7 @@ mod sizing;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     button::Button,
-    dock::{BasePanel, DockArea, Panel, PanelEvent, PanelId, TabGroup},
+    dock::{BasePanel, DockArea, DockPlacement, Panel, PanelEvent, PanelId, TabGroup},
     input::{InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
     popover::Popover,
@@ -65,6 +66,7 @@ pub(crate) struct TableTab {
     editor: Entity<InputState>,
     _editor_subscription: Subscription,
     preview_connection_id: Option<Uuid>,
+    inspector: Entity<inspector::RowInspector>,
     hypertable_details: Option<HypertableDetailsState>,
     hypertable_details_revision: u64,
     hypertable_details_connection: Option<Uuid>,
@@ -78,6 +80,7 @@ impl TableTab {
         session: Entity<Session>,
         dock_area: Entity<DockArea>,
         tab_target: TableTarget,
+        inspector: Entity<inspector::RowInspector>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -142,6 +145,7 @@ impl TableTab {
             editor,
             _editor_subscription: editor_subscription,
             preview_connection_id: None,
+            inspector,
             hypertable_details: None,
             hypertable_details_revision: 0,
             hypertable_details_connection: None,
@@ -228,11 +232,26 @@ impl BasePanel for TableTab {
         }));
     }
 
-    fn set_active(&mut self, _: bool, _: &mut Window, cx: &mut Context<Self>) {
+    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+        if !active {
+            self.cancel_inspector_edit(cx);
+        }
+        let table = cx.entity();
+        self.inspector.update(cx, |inspector, cx| {
+            if active {
+                inspector.set_table(table, cx);
+            } else {
+                inspector.clear_table(table.entity_id(), cx);
+            }
+        });
         cx.notify();
     }
 
     fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_inspector_edit(cx);
+        let id = cx.entity().entity_id();
+        self.inspector
+            .update(cx, |inspector, cx| inspector.clear_table(id, cx));
         self.cancel_pending();
         cx.notify();
     }
@@ -488,6 +507,15 @@ impl Render for TableTab {
                     })
                     .when(self.edits.applying, |this| this.child("Applying…"))
                     .child(div().flex_1())
+                    .child(Button::new("toggle-row-inspector").small().ghost().icon(IconName::PanelRight)
+                        .accessibility_label("Toggle row inspector")
+                        .tooltip("Toggle row inspector")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let dock = this.dock_area.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = dock.update(cx, |dock, cx| dock.toggle_dock(DockPlacement::Right, window, cx));
+                            });
+                        })))
                     .child(
                         div()
                             .flex()
@@ -636,9 +664,12 @@ impl Render for TableTab {
                             .id("preview-table-container")
                             .when(self.edits.editing.is_none(), |table| table.key_context("WorkspaceTable"))
                             .on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                                if this.edits.editing.is_some() {
+                                if this.edits.editing.is_some() && !this.edits.inspector_editing {
                                     this.cancel_edit(window, cx);
                                 }
+                            }))
+                            .capture_any_mouse_down(cx.listener(|this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                                if event.button == MouseButton::Left { this.cancel_inspector_edit(cx); }
                             }))
                             .on_action(cx.listener(|this, _: &PasteSelection, _, cx| {
                                 if this.edits.editing.is_none() { this.paste_selection(cx); } else { cx.propagate(); }

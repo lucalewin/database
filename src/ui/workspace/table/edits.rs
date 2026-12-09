@@ -9,6 +9,7 @@ use crate::ui::workspace::table::TableTab;
 #[derive(Default)]
 pub(crate) struct EditWorkflow {
     pub(crate) editing: Option<(usize, usize)>,
+    pub(crate) inspector_editing: bool,
     pub(crate) applying: bool,
     pub(crate) outcome_unknown: bool,
 }
@@ -84,6 +85,51 @@ impl TableTab {
         cx.notify();
     }
 
+    pub(crate) fn begin_inspector_edit(
+        &mut self,
+        row: usize,
+        col: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        if self.edits.applying
+            || self.edits.outcome_unknown
+            || self.edits.editing.is_some()
+            || self.preview_load.target.is_some()
+        {
+            return None;
+        }
+        let table = self.table.as_ref()?;
+        let state = table.read(cx);
+        let delegate = state.delegate();
+        let snapshot = delegate.edit_snapshot.as_ref()?;
+        if delegate.edits.deleted.contains(&row)
+            || delegate
+                .rows
+                .get(row)
+                .and_then(|values| values.get(col))
+                .is_none()
+            || snapshot
+                .columns
+                .get(col)
+                .is_none_or(|column| !column.editable)
+        {
+            return None;
+        }
+        let value = delegate.edit_value_at(row, col).unwrap_or("").to_owned();
+        self.edits.editing = Some((row, col));
+        self.edits.inspector_editing = true;
+        cx.notify();
+        Some(value)
+    }
+
+    pub(crate) fn cancel_inspector_edit(&mut self, cx: &mut Context<Self>) {
+        if self.edits.inspector_editing {
+            self.edits.editing = None;
+            self.edits.inspector_editing = false;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn stage_edit(
         &mut self,
         value: Option<String>,
@@ -115,6 +161,10 @@ impl TableTab {
     }
 
     pub(crate) fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edits.inspector_editing {
+            self.cancel_inspector_edit(cx);
+            return;
+        }
         if let Some((row, col)) = self.edits.editing.take() {
             if let Some(table) = &self.table {
                 table.update(cx, |table, cx| {

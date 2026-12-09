@@ -4,7 +4,9 @@ mod table;
 #[cfg(test)]
 mod tests;
 
-use gpui_kit::component::dock::{DockArea, DockEvent, DockPlacement, PanelId, panel_handle};
+use gpui_kit::component::dock::{
+    DockArea, DockEvent, DockLayout, DockPlacement, PanelId, panel_handle,
+};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, Focusable, KeyBinding, Subscription, Window, actions,
 };
@@ -14,7 +16,7 @@ use crate::session::Session;
 use crate::ui::connections::ConnectionOverview;
 use crate::ui::explorer::DatabaseTarget;
 use scratchpad::SqlScratchpad;
-use table::TableTab;
+use table::{TableTab, inspector::RowInspector};
 
 actions!(
     workspace_table,
@@ -67,6 +69,7 @@ pub(crate) struct Workspace {
     dock_area: Entity<DockArea>,
     session: Entity<Session>,
     runtime: Handle,
+    inspector: Entity<RowInspector>,
     table_tabs: Vec<TableTabEntry>,
     scratchpads: Vec<Entity<SqlScratchpad>>,
     connection_overview: Option<Entity<ConnectionOverview>>,
@@ -82,6 +85,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let inspector = cx.new(|cx| RowInspector::new(window, cx));
+        dock_area.update(cx, |area, cx| {
+            area.set_dock(
+                DockPlacement::Right,
+                DockLayout::tabs().panel_view(panel_handle(inspector.clone()), cx),
+                window,
+                cx,
+            );
+            area.set_dock_size(DockPlacement::Right, window.rem_size() * 20., window, cx);
+            if area.is_dock_open(DockPlacement::Right) {
+                area.toggle_dock(DockPlacement::Right, window, cx);
+            }
+        });
         let dock_subscription =
             cx.subscribe_in(&dock_area, window, |this, area, event, window, cx| {
                 if matches!(event, DockEvent::LayoutChanged) {
@@ -92,6 +108,7 @@ impl Workspace {
             dock_area,
             session,
             runtime,
+            inspector,
             table_tabs: Vec::new(),
             scratchpads: Vec::new(),
             connection_overview: None,
@@ -215,6 +232,7 @@ impl Workspace {
                         self.session.clone(),
                         self.dock_area.clone(),
                         target.clone(),
+                        self.inspector.clone(),
                         window,
                         cx,
                     )

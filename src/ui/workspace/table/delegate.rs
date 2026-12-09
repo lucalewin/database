@@ -263,7 +263,7 @@ impl WorkspaceTableDelegate {
         self.value_at(row, col)
     }
 
-    fn is_default(&self, row: usize, col: usize) -> bool {
+    pub(crate) fn is_default(&self, row: usize, col: usize) -> bool {
         self.edit_snapshot
             .as_ref()
             .and_then(|snapshot| row.checked_sub(snapshot.rows.len()))

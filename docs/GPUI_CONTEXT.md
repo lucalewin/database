@@ -85,6 +85,13 @@ Rendering details:
 - A preview without an edit snapshot exposes a read-only explanation supplied by the backend or connection capability boundary.
 - Do not use raw selection colors in application code; use the theme token.
 
+## Row inspector
+
+- Workspace owns a retained row inspector panel in the collapsible, resizable right dock. The active table tab binds itself to the inspector through its dock activation callbacks; switching away or closing the tab clears that binding. The panel owns its filter and hide-NULL state and observes the bound table so it follows selection and staged changes.
+- Inspector editing uses its own retained multiline editor and explicit Stage/NULL/Cancel actions, while sharing the table tab’s pending-edit and staged-change workflow. Inline grid editing continues to use the single-line editor. Inspector editing must block apply/refresh/close until staged or cancelled.
+- Inspector type information comes from session metadata only while the table target matches the active connection, database, and schema.
+- Keep SQL NULL, an empty string, and a new row’s database DEFAULT distinct in the inspector.
+
 ## Cell editing
 
 The current cell editor is deliberately a single-line `InputState` / `Input`, not a `Textarea`.
