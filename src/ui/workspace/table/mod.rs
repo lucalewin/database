@@ -306,24 +306,11 @@ impl Panel for TableTab {
 impl Render for TableTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let table = self.table.clone();
-        let (editable, row_available, can_add, changes, change_count, row_count) = table
+        let (row_available, can_add, changes, change_count, row_count) = table
             .as_ref()
             .map(|table| {
                 let state = table.read(cx);
                 let delegate = state.delegate();
-                let editable = state
-                    .selected_cell()
-                    .and_then(|(row, col)| col.checked_sub(1).map(|col| (row, col)))
-                    .is_some_and(|(row, col)| {
-                        delegate.edit_snapshot.as_ref().is_some_and(|snapshot| {
-                            row < delegate.rows.len()
-                                && !delegate.edits.deleted.contains(&row)
-                                && snapshot
-                                    .columns
-                                    .get(col)
-                                    .is_some_and(|column| column.editable)
-                        })
-                    });
                 let can_add = delegate.edit_snapshot.is_some();
                 let row_available = delegate
                     .selected_rows(state.selection())
@@ -370,7 +357,6 @@ impl Render for TableTab {
                     )
                 }));
                 (
-                    editable,
                     row_available,
                     can_add,
                     changes,
@@ -446,6 +432,55 @@ impl Render for TableTab {
                                 this.refresh_table(window, cx);
                             })),
                     )
+                    .child(Button::new("add-row").small().ghost().icon(IconName::Plus).accessibility_label("Add row").tooltip("Add row").disabled(!can_add || self.edits.editing.is_some() || self.edits.applying || self.edits.outcome_unknown || self.preview_load.target.is_some()).on_click(cx.listener(|this, _, _, cx| this.add_row(false, cx))))
+                    .child(Button::new("remove-row").small().ghost().icon(IconName::Minus).accessibility_label("Delete selected rows").tooltip("Delete selected rows").disabled(!can_add || !row_available || self.edits.editing.is_some() || self.edits.applying || self.edits.outcome_unknown || self.preview_load.target.is_some()).on_click(cx.listener(|this, _, _, cx| this.remove_row(cx))))
+                    .child(Button::new("duplicate-row").small().ghost().icon(IconName::CopyPlus).accessibility_label("Duplicate selected rows").tooltip("Duplicate selected rows (Ctrl+D)").disabled(!can_add || !row_available || self.edits.editing.is_some() || self.edits.applying || self.edits.outcome_unknown || self.preview_load.target.is_some()).on_click(cx.listener(|this, _, _, cx| this.add_row(true, cx))))
+                    .when(change_count > 0 || self.edits.editing.is_some(), |bar| {
+                        bar.child(
+                            Button::new("apply-edits")
+                                .small()
+                                .success()
+                                .icon(IconName::ArrowUp)
+                                .accessibility_label("Apply staged changes")
+                                .tooltip("Apply staged changes")
+                                .disabled(
+                                    change_count == 0
+                                        || self.edits.editing.is_some()
+                                        || self.edits.applying
+                                        || self.edits.outcome_unknown
+                                        || self.preview_load.target.is_some(),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_changes(window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("discard-edits")
+                                .small()
+                                .ghost()
+                                .icon(IconName::Undo2)
+                                .accessibility_label("Discard staged changes and current edit")
+                                .tooltip("Discard staged changes and current edit")
+                                .disabled(
+                                    (change_count == 0 && self.edits.editing.is_none())
+                                        || self.edits.applying,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.discard_edits(window, cx)
+                                })),
+                        )
+                        .child(
+                            Popover::new("staged-changes")
+                                .trigger(Button::new("review-staged-changes").small().ghost().label(format!("{change_count} staged")).tooltip("Review staged changes"))
+                                .content(move |_, _, _| {
+                                    div().id("staged-changes-list").w_96().max_h_64().overflow_y_scroll().text_sm()
+                                        .child("Staged changes (not yet applied)")
+                                        .children(changes.iter().cloned().map(|change| div().child(change)))
+                                }),
+                        )
+                    })
+                    .when(self.edits.applying, |this| this.child("Applying…"))
+                    .child(div().flex_1())
                     .child(
                         div()
                             .flex()
@@ -575,90 +610,7 @@ impl Render for TableTab {
                                     }),
                             )
                         },
-                    )
-                    .child(div().flex_1())
-                    .child(Button::new("add-row").small().ghost().label("Add row").disabled(!can_add || self.edits.editing.is_some() || self.edits.applying || self.edits.outcome_unknown || self.preview_load.target.is_some()).on_click(cx.listener(|this, _, _, cx| this.add_row(false, cx))))
-                    .child(Button::new("duplicate-row").small().ghost().label("Duplicate rows").tooltip("Duplicate selected rows (Ctrl+D)").disabled(!can_add || !row_available || self.edits.editing.is_some() || self.edits.applying || self.edits.outcome_unknown || self.preview_load.target.is_some()).on_click(cx.listener(|this, _, _, cx| this.add_row(true, cx))))
-                    .child(Button::new("remove-row").small().ghost().label("Delete rows").disabled(!can_add || !row_available || self.edits.editing.is_some() || self.edits.applying || self.edits.outcome_unknown || self.preview_load.target.is_some()).on_click(cx.listener(|this, _, _, cx| this.remove_row(cx))))
-                    .when(change_count > 0 || self.edits.editing.is_some(), |bar| {
-                        bar.child(
-                            Popover::new("staged-changes")
-                                .trigger(Button::new("review-staged-changes").small().ghost().label(format!("{change_count} staged")).tooltip("Review staged changes"))
-                                .content(move |_, _, _| {
-                                    div().id("staged-changes-list").w_96().max_h_64().overflow_y_scroll().text_sm()
-                                        .child("Staged changes (not yet applied)")
-                                        .children(changes.iter().cloned().map(|change| div().child(change)))
-                                }),
-                        )
-                        .child(
-                            Button::new("apply-edits")
-                                .small()
-                                .success()
-                                .label("Apply")
-                                .accessibility_label("Apply staged changes")
-                                .tooltip("Apply staged changes")
-                                .disabled(
-                                    change_count == 0
-                                        || self.edits.editing.is_some()
-                                        || self.edits.applying
-                                        || self.edits.outcome_unknown
-                                        || self.preview_load.target.is_some(),
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.apply_changes(window, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("discard-edits")
-                                .small()
-                                .ghost()
-                                .label("Discard")
-                                .accessibility_label("Discard staged changes and current edit")
-                                .tooltip("Discard staged changes and current edit")
-                                .disabled(
-                                    (change_count == 0 && self.edits.editing.is_none())
-                                        || self.edits.applying,
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.discard_edits(window, cx)
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new("edit-cell")
-                            .small()
-                            .ghost()
-                            .label("Edit cell")
-                            .tooltip("Edit selected cell (F2)")
-                            .disabled(
-                                !editable
-                                    || self.edits.editing.is_some()
-                                    || self.edits.applying
-                                    || self.edits.outcome_unknown
-                                    || self.preview_load.target.is_some(),
-                            )
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.begin_edit(window, cx)),
-                            ),
-                    )
-                    .when(self.edits.editing.is_some(), |this| {
-                        this.child(
-                            Button::new("stage-null")
-                                .small()
-                                .ghost()
-                                .label("Set SQL NULL")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.stage_edit(None, window, cx)
-                                })),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("Enter to stage · Esc to cancel"),
-                        )
-                    })
-                    .when(self.edits.applying, |this| this.child("Applying…")),
+                    ),
             )
             .when(!self.stable_order && self.table.is_some(), |this| {
                 this.child(

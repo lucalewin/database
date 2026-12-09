@@ -310,9 +310,14 @@ mod theme_tests {
         theme.apply_config(config);
         assert_eq!(theme.mode, ThemeMode::Dark);
         assert_eq!(theme.colors.background, Hsla::from(rgb(0x1b1f27)));
+        assert_eq!(theme.colors.button_success, Hsla::from(rgb(0x00a63e)));
+        assert_eq!(
+            theme.colors.button_success_foreground,
+            Hsla::from(rgb(0x071d10))
+        );
         assert_eq!(
             theme.colors.table_active,
-            Hsla::from(rgb(0x55b8ff)).alpha(0.2)
+            Hsla::from(rgb(0x6aa8db)).alpha(0.2)
         );
     }
 }

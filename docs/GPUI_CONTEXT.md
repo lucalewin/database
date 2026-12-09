@@ -79,7 +79,7 @@ Rendering details:
 
 - Table size is `Size::XSmall` through `PREVIEW_TABLE_SIZE`.
 - Column auto-width measures `single_line_display` and is capped only for initial width; users can resize beyond the initial cap.
-- Selection uses `cx.theme().table_active`, configured as a dark blue `#315b7d` in `themes/one-dark.json`.
+- Selection uses `cx.theme().table_active`, configured as blue `#6aa8db` in `themes/db-viewer-dark.json` (the theme loader clamps selection opacity).
 - A selected cell renders an absolute inner surface over `table_cell_padding()` so adjacent selected columns have one continuous fill with no padding gap.
 - Do not use raw selection colors in application code; use the theme token.
 
@@ -102,7 +102,7 @@ Workflow:
 - The overlay is explicitly opaque with `cx.theme().background` on both wrapper and Input. Do not use a translucent selection token for the editor surface.
 - Input/cell styling matches `XSmall`, `JetBrains Mono`, `text_xs`, zero padding, no border/appearance.
 - The editor spans its cell plus up to the next column and has a minimum 12rem width.
-- Enter stages the edit. Escape cancels and restores selection to the cell.
+- Enter stages the edit. Escape cancels and restores selection to the cell. The editor’s `NULL` button stages SQL NULL without leaving the cell editor first.
 - Clicking another table cell cancels the old edit and continues the click; it can start editing the new cell on double-click.
 - Clicking inside the editor must not cancel it. The `InputEvent::Blur` subscription and true outside-container interaction own dismissal.
 - `begin_edit_at` clears selection, which emits `TableEvent::ClearSelection`. Never interpret that initial event as an outside-click cancellation; doing so closes editing immediately and broke both double-click and F2.
@@ -137,11 +137,11 @@ Editable schema policy:
 ## Theme policy
 
 - Use semantic `cx.theme()` tokens, not literals in application UI.
-- The project embeds `themes/one-dark.json` as its default theme and watches the local file when launched from the repository.
+- The project embeds `themes/db-viewer-dark.json` as its default theme and watches the local file when launched from the repository.
 - Current relevant table values:
   - selection: `table_active`
   - theme JSON key: `table.active.background`
-  - current dark blue: `#315b7d`
+  - current blue: `#6aa8db` (rendered at the framework’s selection opacity)
   - normal background: `background`
   - edit/focus border: `primary`
 

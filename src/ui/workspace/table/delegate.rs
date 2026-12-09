@@ -1,5 +1,6 @@
 use gpui_kit::component::{
     Icon, Sizable,
+    button::{Button, ButtonVariants as _},
     input::{Input, InputState},
     table::{Column, TableDelegate, TableEvent, TableSelection, TableState},
 };
@@ -475,7 +476,38 @@ impl TableDelegate for WorkspaceTableDelegate {
                                 .p_0()
                                 .rounded_none()
                                 .h_full()
-                                .aria_label("Cell value"),
+                                .aria_label("Cell value")
+                                .when_some(self.sort_target.clone(), |input, target| {
+                                    let press_target = target.clone();
+                                    input.suffix(
+                                        div()
+                                            .id("stage-null-hit-target")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                move |_, window, cx| {
+                                                    window.prevent_default();
+                                                    cx.stop_propagation();
+                                                    let _ = press_target.update(cx, |tab, cx| {
+                                                        tab.stage_edit(None, window, cx);
+                                                    });
+                                                },
+                                            )
+                                            .child(
+                                                Button::new("stage-null")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("NULL")
+                                                    .accessibility_label("Set cell to SQL NULL")
+                                                    .tooltip("Set cell to SQL NULL")
+                                                    .on_click(move |_, window, cx| {
+                                                        cx.stop_propagation();
+                                                        let _ = target.update(cx, |tab, cx| {
+                                                            tab.stage_edit(None, window, cx);
+                                                        });
+                                                    }),
+                                            ),
+                                    )
+                                }),
                         ),
                 ))
                 .into_any_element();
