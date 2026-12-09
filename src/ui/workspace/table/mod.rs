@@ -178,6 +178,43 @@ pub(crate) fn boolean_options(
     options
 }
 
+pub(crate) fn choice_options(
+    column: &crate::database::table::EditColumn,
+    value: Option<&str>,
+    default: bool,
+) -> Option<Vec<(String, Option<String>, bool)>> {
+    use crate::database::table::EditValueKind;
+    if column.kind == EditValueKind::Boolean {
+        return Some(
+            boolean_options(column.nullable, value, default)
+                .into_iter()
+                .map(|(label, value, checked)| {
+                    (label.to_owned(), value.map(str::to_owned), checked)
+                })
+                .collect(),
+        );
+    }
+    let labels = column.enum_values.as_ref()?;
+    let mut options = labels
+        .iter()
+        .map(|label| {
+            (
+                if label.is_empty() {
+                    "\"\"".to_owned()
+                } else {
+                    label.clone()
+                },
+                Some(label.clone()),
+                !default && value == Some(label.as_str()),
+            )
+        })
+        .collect::<Vec<_>>();
+    if column.nullable {
+        options.push(("SQL NULL".into(), None, !default && value.is_none()));
+    }
+    Some(options)
+}
+
 pub(crate) fn remap_selection(selection: TableSelection, from: usize, to: usize) -> TableSelection {
     let remap = |index| {
         if index == from {

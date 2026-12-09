@@ -194,6 +194,7 @@ mod tests {
                 has_default: false,
                 nullable: true,
                 kind: crate::database::table::EditValueKind::Other,
+                enum_values: None,
             }],
             vec![
                 EditRow {
@@ -264,6 +265,7 @@ mod tests {
                     has_default: false,
                     nullable: true,
                     kind: crate::database::table::EditValueKind::Other,
+                    enum_values: None,
                 },
                 EditColumn {
                     name: "b".into(),
@@ -271,6 +273,7 @@ mod tests {
                     has_default: false,
                     nullable: true,
                     kind: crate::database::table::EditValueKind::Other,
+                    enum_values: None,
                 },
             ],
             vec![

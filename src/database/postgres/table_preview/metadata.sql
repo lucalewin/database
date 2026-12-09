@@ -14,6 +14,9 @@ SELECT pg_catalog.json_build_object(
             'writable', a.attgenerated = '' AND a.attidentity = '',
             'has_default', a.atthasdef OR t.typdefaultbin IS NOT NULL,
             'nullable', NOT a.attnotnull,
+            'enum_values', CASE WHEN t.typtype = 'e' THEN COALESCE(
+                (SELECT pg_catalog.json_agg(e.enumlabel::text ORDER BY e.enumsortorder) FROM pg_catalog.pg_enum e WHERE e.enumtypid = t.oid), '[]'::json
+            ) ELSE NULL END,
             'primary_key', EXISTS (SELECT 1 FROM pg_catalog.pg_index pk
                     WHERE pk.indrelid = a.attrelid AND pk.indisprimary
                       AND pk.indisvalid AND a.attnum = ANY(pk.indkey))

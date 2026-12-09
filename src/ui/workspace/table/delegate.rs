@@ -10,8 +10,8 @@ use gpui_kit::{
     ParentElement as _, Pixels, SharedString, WeakEntity, Window, deferred, div, px,
 };
 
-use crate::database::table::{EditSnapshot, EditValueKind, PreviewSort, StagedEdits, TablePreview};
-use crate::ui::workspace::table::{TableTab, boolean_options, preview_cell_display};
+use crate::database::table::{EditSnapshot, PreviewSort, StagedEdits, TablePreview};
+use crate::ui::workspace::table::{TableTab, choice_options, preview_cell_display};
 use gpui_kit::{
     InteractiveElement as _, StatefulInteractiveElement as _, Styled as _,
     component::ActiveTheme as _, prelude::FluentBuilder as _,
@@ -530,77 +530,78 @@ impl TableDelegate for WorkspaceTableDelegate {
         }
 
         let value = self.value_at(row_ix, col_ix - 1);
-        let boolean = self
+        let default = self.is_default(row_ix, col_ix - 1);
+        let options = self
             .edit_snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.columns.get(col_ix - 1))
-            .filter(|column| {
-                column.editable
-                    && column.kind == EditValueKind::Boolean
-                    && !self.edits.deleted.contains(&row_ix)
-            })
-            .map(|column| column.nullable);
+            .filter(|column| column.editable && !self.edits.deleted.contains(&row_ix))
+            .and_then(|column| choice_options(column, value, default));
         let staged = self.edits.get(row_ix, col_ix - 1).is_some();
         let selected = self
             .selection
             .is_some_and(|range| range.contains(row_ix, col_ix));
-        let default = self.is_default(row_ix, col_ix - 1);
         let text = if default {
             "DEFAULT".to_owned()
         } else {
             preview_cell_display(value).into_owned()
         };
-        let content = if let (Some(nullable), Some(target)) = (boolean, self.sort_target.clone()) {
-            let options = boolean_options(nullable, value, default);
-            let preview = cx.entity().downgrade();
-            let preview_id = cx.entity().entity_id();
-            let column_key = self.columns[col_ix - 1].key.to_string();
-            Button::new(format!("boolean-{row_ix}-{column_key}"))
-                .xsmall()
-                .ghost()
-                .label(text)
-                .dropdown_caret(true)
-                .accessibility_label(format!(
-                    "Set {} in row {}",
-                    self.columns[col_ix - 1].name,
-                    self.row_offset + row_ix as u64 + 1
-                ))
-                .dropdown_menu(move |mut menu, _, _| {
-                    for (label, choice, checked) in options.iter().copied() {
-                        let target = target.clone();
-                        menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(
-                            move |_, _, cx| {
-                                let _ = target.update(cx, |tab, cx| {
-                                    let valid = tab.table.as_ref().is_some_and(|table| {
-                                        table.entity_id() == preview_id
-                                            && table.read(cx).selected_cell()
-                                                == Some((row_ix, col_ix))
+        let content =
+            if let (Some(options), Some(target)) = (options.clone(), self.sort_target.clone()) {
+                let preview = cx.entity().downgrade();
+                let preview_id = cx.entity().entity_id();
+                let column_key = self.columns[col_ix - 1].key.to_string();
+                Button::new(format!("boolean-{row_ix}-{column_key}"))
+                    .xsmall()
+                    .ghost()
+                    .label(text)
+                    .dropdown_caret(true)
+                    .accessibility_label(format!(
+                        "Set {} in row {}",
+                        self.columns[col_ix - 1].name,
+                        self.row_offset + row_ix as u64 + 1
+                    ))
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for (label, choice, checked) in options.iter().cloned() {
+                            let target = target.clone();
+                            menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(
+                                move |_, _, cx| {
+                                    let _ = target.update(cx, |tab, cx| {
+                                        let valid = tab.table.as_ref().is_some_and(|table| {
+                                            table.entity_id() == preview_id
+                                                && table.read(cx).selected_cell()
+                                                    == Some((row_ix, col_ix))
+                                        });
+                                        if valid {
+                                            tab.stage_choice_at(
+                                                row_ix,
+                                                col_ix - 1,
+                                                choice.as_deref(),
+                                                cx,
+                                            );
+                                        }
                                     });
-                                    if valid {
-                                        tab.stage_boolean_at(row_ix, col_ix - 1, choice, cx);
-                                    }
-                                });
-                            },
-                        ));
-                    }
-                    menu
-                })
-                .on_open_change(move |open, _, cx| {
-                    if *open {
-                        let _ = preview.update(cx, |table, cx| {
-                            table
-                                .delegate_mut()
-                                .begin_selection((row_ix, col_ix), false);
-                            table.delegate_mut().selecting = false;
-                            table.set_selected_cell(row_ix, col_ix, cx);
-                            cx.notify();
-                        });
-                    }
-                })
-                .into_any_element()
-        } else {
-            div().child(text).into_any_element()
-        };
+                                },
+                            ));
+                        }
+                        menu
+                    })
+                    .on_open_change(move |open, _, cx| {
+                        if *open {
+                            let _ = preview.update(cx, |table, cx| {
+                                table
+                                    .delegate_mut()
+                                    .begin_selection((row_ix, col_ix), false);
+                                table.delegate_mut().selecting = false;
+                                table.set_selected_cell(row_ix, col_ix, cx);
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .into_any_element()
+            } else {
+                div().child(text).into_any_element()
+            };
         let padding = crate::ui::workspace::table::PREVIEW_TABLE_SIZE.table_cell_padding();
         div()
             .relative()
@@ -642,7 +643,7 @@ impl TableDelegate for WorkspaceTableDelegate {
                                 .begin_selection((row_ix, col_ix), event.modifiers.shift);
                             table.set_selected_cell(row_ix, col_ix, cx);
                             table.focus_handle(cx).focus(window, cx);
-                            if event.click_count == 2 && boolean.is_none() {
+                            if event.click_count == 2 && options.is_none() {
                                 cx.emit(TableEvent::DoubleClickedCell(row_ix, col_ix));
                             }
                             cx.stop_propagation();

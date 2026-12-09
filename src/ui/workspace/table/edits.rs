@@ -2,7 +2,7 @@ use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::{App, Context, Focusable as _, Window};
 use std::time::Instant;
 
-use crate::database::table::{ApplyError, EditValueKind};
+use crate::database::table::ApplyError;
 use crate::session::RequestKind;
 use crate::ui::workspace::table::TableTab;
 use gpui_kit::component::table::TableSelection;
@@ -86,7 +86,7 @@ impl TableTab {
         cx.notify();
     }
 
-    pub(crate) fn stage_boolean_at(
+    pub(crate) fn stage_choice_at(
         &mut self,
         row: usize,
         col: usize,
@@ -100,9 +100,6 @@ impl TableTab {
         {
             return;
         }
-        if value.is_some_and(|value| !matches!(value, "true" | "false")) {
-            return;
-        }
         let Some(table) = &self.table else {
             return;
         };
@@ -110,7 +107,7 @@ impl TableTab {
             let selected = matches!(table.selection(), TableSelection::Cell(selected, _) | TableSelection::Row(selected) if selected == row);
             let delegate = table.delegate_mut();
             let Some(snapshot) = &delegate.edit_snapshot else { return false; };
-            if !selected || delegate.edits.deleted.contains(&row) || snapshot.columns.get(col).is_none_or(|column| !column.editable || column.kind != EditValueKind::Boolean || (value.is_none() && !column.nullable)) { return false; }
+            if !selected || delegate.edits.deleted.contains(&row) || snapshot.columns.get(col).is_none_or(|column| !column.accepts_choice(value)) { return false; }
             let staged = delegate.edits.stage(snapshot, row, col, value.map(str::to_owned));
             if staged { cx.notify(); }
             staged

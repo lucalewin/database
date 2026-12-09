@@ -16,6 +16,7 @@ pub(crate) struct EditColumn {
     pub editable_type: Option<String>,
     pub has_default: bool,
     pub nullable: bool,
+    pub enum_values: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +46,7 @@ impl EditSnapshot {
                 editable: column.editable_type.is_some(),
                 has_default: column.has_default,
                 nullable: column.nullable,
+                enum_values: column.enum_values.clone().map(Into::into),
                 kind: match column.editable_type.as_deref() {
                     Some("\"pg_catalog\".\"bool\"") => EditValueKind::Boolean,
                     Some("\"pg_catalog\".\"uuid\"") => EditValueKind::Uuid,
@@ -295,7 +297,8 @@ mod tests {
             .await
             .unwrap();
         let result = AssertUnwindSafe(async {
-            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TABLE {schema}.\"edit test\" (id int PRIMARY KEY, \"str\"\"col\" text, n int, g int GENERATED ALWAYS AS (n + 1) STORED, flag boolean NOT NULL DEFAULT false, external_id uuid)"))).execute(&pool).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TYPE {schema}.status_type AS ENUM ('ready', 'has space', 'NULL')"))).execute(&pool).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TABLE {schema}.\"edit test\" (id int PRIMARY KEY, \"str\"\"col\" text, n int, g int GENERATED ALWAYS AS (n + 1) STORED, flag boolean NOT NULL DEFAULT false, external_id uuid, status {schema}.status_type)"))).execute(&pool).await.unwrap();
             sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {schema}.\"edit test\" (id, \"str\"\"col\", n) VALUES (1, 'one', 1), (2, 'two', 2)"))).execute(&pool).await.unwrap();
             let connection = test_connection(
                 "integration",
@@ -316,6 +319,7 @@ mod tests {
             assert!(!snapshot.columns[4].nullable);
             assert_eq!(snapshot.columns[5].kind, crate::database::table::EditValueKind::Uuid);
             assert!(snapshot.columns[5].nullable);
+            assert_eq!(snapshot.columns[6].enum_values.as_deref(), Some(["ready".to_owned(), "has space".to_owned(), "NULL".to_owned()].as_slice()));
             let first = native
                 .rows
                 .iter()
@@ -426,6 +430,7 @@ mod tests {
             editable_type: Some(data_type.into()),
             has_default: false,
             nullable,
+            enum_values: None,
         })
         .collect();
         let snapshot = EditSnapshot {
@@ -451,6 +456,7 @@ mod tests {
                 editable_type: Some("\"pg_catalog\".\"text\"".into()),
                 has_default: false,
                 nullable: true,
+                enum_values: None,
             }],
             keys: vec!["id".into()],
             rows: vec![EditRow {
@@ -481,12 +487,14 @@ mod tests {
                     editable_type: Some("\"pg_catalog\".\"text\"".into()),
                     has_default: false,
                     nullable: true,
+                    enum_values: None,
                 },
                 EditColumn {
                     name: "id".into(),
                     editable_type: None,
                     has_default: false,
                     nullable: true,
+                    enum_values: None,
                 },
             ],
             keys: vec!["id".into()],

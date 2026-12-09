@@ -351,6 +351,7 @@ mod tests {
                         has_default: false,
                         nullable: true,
                         kind: crate::database::table::EditValueKind::Other,
+                        enum_values: None,
                     }],
                     vec![crate::database::table::EditRow {
                         originals: vec![Some("old".into())],

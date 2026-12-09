@@ -1,6 +1,6 @@
 use crate::{
     database::table::EditValueKind,
-    ui::workspace::table::{TableTab, boolean_options},
+    ui::workspace::table::{TableTab, choice_options},
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
@@ -112,18 +112,18 @@ impl RowInspector {
         });
     }
 
-    fn stage_boolean(
+    fn stage_choice(
         &mut self,
         row: usize,
         col: usize,
-        value: Option<&'static str>,
+        value: Option<&str>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(table) = self.target.as_ref().and_then(WeakEntity::upgrade) else {
             return;
         };
-        table.update(cx, |table, cx| table.stage_boolean_at(row, col, value, cx));
+        table.update(cx, |table, cx| table.stage_choice_at(row, col, value, cx));
     }
 
     fn cancel_edit(&mut self, cx: &mut Context<Self>) {
@@ -248,6 +248,8 @@ impl Render for RowInspector {
                         .and_then(|snapshot| snapshot.columns.get(col));
                     let kind = column_edit.map_or(EditValueKind::Other, |column| column.kind);
                     let nullable = column_edit.is_some_and(|column| column.nullable);
+                    let options =
+                        column_edit.and_then(|column| choice_options(column, value, default));
                     let editable = !tab.edits.applying
                         && !tab.edits.outcome_unknown
                         && tab.preview_load.target.is_none()
@@ -268,6 +270,7 @@ impl Render for RowInspector {
                         editable,
                         kind,
                         nullable,
+                        options,
                     ));
                 }
             }
@@ -352,8 +355,9 @@ impl Render for RowInspector {
                             default,
                             old,
                             editable,
-                            kind,
+                            _kind,
                             nullable,
+                            options,
                         )| {
                             let details = type_info.as_ref().map(|(_, details)| details.clone());
                             let editing_field = editing == Some((row, col));
@@ -382,7 +386,7 @@ impl Render for RowInspector {
                                 })
                                 .child(div().flex_1())
                                 .when(
-                                    editable && editing.is_none() && kind != EditValueKind::Boolean,
+                                    editable && editing.is_none() && options.is_none(),
                                     |label| {
                                         label.child(
                                             Button::new(format!("edit-inspector-field-{name}"))
@@ -406,8 +410,8 @@ impl Render for RowInspector {
                                 );
                             let text = inspector_value(value.as_deref(), default);
                             let mut value_column = div().min_w_0();
-                            if kind == EditValueKind::Boolean && editable && editing.is_none() {
-                                let options = boolean_options(nullable, value.as_deref(), default);
+                            if let Some(options) = options.filter(|_| editable && editing.is_none())
+                            {
                                 let panel = cx.entity().downgrade();
                                 let target_id = self.target_id;
                                 value_column = value_column.child(
@@ -418,7 +422,7 @@ impl Render for RowInspector {
                                         .dropdown_caret(true)
                                         .accessibility_label(format!("Set {name}"))
                                         .dropdown_menu(move |mut menu, _, _| {
-                                            for (label, choice, checked) in options.iter().copied()
+                                            for (label, choice, checked) in options.iter().cloned()
                                             {
                                                 let panel = panel.clone();
                                                 menu = menu.item(
@@ -433,9 +437,12 @@ impl Render for RowInspector {
                                                                             cx,
                                                                         )
                                                                     {
-                                                                        panel.stage_boolean(
-                                                                            row, col, choice,
-                                                                            window, cx,
+                                                                        panel.stage_choice(
+                                                                            row,
+                                                                            col,
+                                                                            choice.as_deref(),
+                                                                            window,
+                                                                            cx,
                                                                         );
                                                                     }
                                                                 });

@@ -384,6 +384,7 @@ fn deleting_a_reversed_selection_stages_originals_and_removes_new_rows() {
             has_default: false,
             nullable: true,
             kind: crate::database::table::EditValueKind::Other,
+            enum_values: None,
         }],
         vec![
             EditRow {
@@ -431,6 +432,7 @@ fn duplicating_a_range_preserves_order_and_uses_server_defaults() {
                 has_default: true,
                 nullable: true,
                 kind: crate::database::table::EditValueKind::Other,
+                enum_values: None,
             },
             EditColumn {
                 name: "value".into(),
@@ -438,6 +440,7 @@ fn duplicating_a_range_preserves_order_and_uses_server_defaults() {
                 has_default: false,
                 nullable: true,
                 kind: crate::database::table::EditValueKind::Other,
+                enum_values: None,
             },
             EditColumn {
                 name: "generated".into(),
@@ -445,6 +448,7 @@ fn duplicating_a_range_preserves_order_and_uses_server_defaults() {
                 has_default: true,
                 nullable: true,
                 kind: crate::database::table::EditValueKind::Other,
+                enum_values: None,
             },
         ],
         vec![
@@ -526,4 +530,34 @@ fn boolean_menus_respect_nullability_and_default_values() {
             .iter()
             .all(|(_, _, checked)| !checked)
     );
+}
+
+#[test]
+fn enum_menu_preserves_order_and_distinguishes_null_from_label() {
+    use crate::database::table::{EditColumn, EditValueKind};
+    use crate::ui::workspace::table::choice_options;
+    let mut column = EditColumn {
+        name: "status".into(),
+        editable: true,
+        has_default: false,
+        nullable: true,
+        kind: EditValueKind::Other,
+        enum_values: Some(vec!["ready".into(), "NULL".into(), "".into()].into()),
+    };
+    let choices = choice_options(&column, Some("NULL"), false).unwrap();
+    assert_eq!(
+        choices
+            .iter()
+            .map(|(label, _, _)| label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["ready", "NULL", "\"\"", "SQL NULL"]
+    );
+    assert!(choices[1].2);
+    assert!(!choices[3].2);
+    assert!(column.accepts_choice(Some("NULL")));
+    assert!(column.accepts_choice(None));
+    assert!(!column.accepts_choice(Some("missing")));
+    column.nullable = false;
+    assert!(!column.accepts_choice(None));
+    assert_eq!(choice_options(&column, None, true).unwrap().len(), 3);
 }

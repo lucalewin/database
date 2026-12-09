@@ -106,6 +106,23 @@ pub(crate) struct EditColumn {
     pub(crate) has_default: bool,
     pub(crate) nullable: bool,
     pub(crate) kind: EditValueKind,
+    pub(crate) enum_values: Option<std::sync::Arc<[String]>>,
+}
+
+impl EditColumn {
+    pub(crate) fn accepts_choice(&self, value: Option<&str>) -> bool {
+        if !self.editable || (self.kind != EditValueKind::Boolean && self.enum_values.is_none()) {
+            return false;
+        }
+        match value {
+            None => self.nullable,
+            Some(value) if self.kind == EditValueKind::Boolean => matches!(value, "true" | "false"),
+            Some(value) => self
+                .enum_values
+                .as_ref()
+                .is_some_and(|values| values.iter().any(|label| label == value)),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -283,6 +300,7 @@ mod row_tests {
                 has_default: false,
                 nullable: true,
                 kind: EditValueKind::Uuid,
+                enum_values: None,
             }],
             vec![EditRow {
                 originals: vec![None],
@@ -315,6 +333,7 @@ mod row_tests {
                 has_default: false,
                 nullable: true,
                 kind: crate::database::table::EditValueKind::Other,
+                enum_values: None,
             }],
             vec![EditRow {
                 originals: vec![Some("original".into())],

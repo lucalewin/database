@@ -21,6 +21,7 @@ pub(crate) struct PreviewColumn {
     pub(crate) writable: bool,
     pub(crate) has_default: bool,
     pub(crate) nullable: bool,
+    pub(crate) enum_values: Option<Vec<String>>,
     pub(crate) primary_key: bool,
 }
 
@@ -72,6 +73,7 @@ impl PreviewMetadata {
                     editable_type,
                     has_default: column.has_default,
                     nullable: column.nullable,
+                    enum_values: column.enum_values.clone(),
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
